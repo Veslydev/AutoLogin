@@ -49,15 +49,18 @@ val nativeCompile = tasks.register<Exec>("nativeCompile") {
     group = "build"
     description = "Bundle AutoLogin into the pinned Zenith 26.3.0 native executable (opt-in)."
     val graalHome = providers.gradleProperty("graalVmHome")
+    val builderHeap = providers.gradleProperty("nativeBuilderHeapGiB").getOrElse("4").toInt()
     val pluginJar = tasks.jar.flatMap { it.archiveFile }
     dependsOn(tasks.jar)
     inputs.file(pluginJar)
     inputs.property("graalVmHome", graalHome.orElse(""))
+    inputs.property("builderHeapGiB", builderHeap)
     inputs.files(runtimeJar.map { file(it) })
     outputs.file(nativeBinary)
     doFirst {
         check(mc == "26.3.0") { "Native builds target Zenith 3.8.2 / Minecraft 26.3.0 only" }
         check(graalHome.isPresent && runtimeJar.isPresent) { "Supply -PgraalVmHome and -PzenithRuntimeJar" }
+        check(builderHeap > 0) { "Native builder heap must be a positive number of GiB" }
         val nativeImage = file("${graalHome.get()}/bin/native-image")
         val core = file(runtimeJar.get())
         val digest = MessageDigest.getInstance("SHA-256")
@@ -75,7 +78,7 @@ val nativeCompile = tasks.register<Exec>("nativeCompile") {
         val out = nativeBinary.get().asFile
         out.parentFile.mkdirs()
         commandLine(nativeImage, "--no-fallback", "-Ob", "--parallelism=2", "-J-XX:ActiveProcessorCount=2",
-            "-J-XX:+ExitOnOutOfMemoryError", "-J-Xmx4g", "--gc=serial",
+            "-J-XX:+ExitOnOutOfMemoryError", "-J-Xmx${builderHeap}g", "--gc=serial",
             "-march=compatibility", "-R:MaxHeapSize=512m", "-cp",
             core.path + File.pathSeparator + pluginJar.get().asFile.path,
             "-o", out.absolutePath, "com.zenith.Proxy")

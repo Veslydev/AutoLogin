@@ -7,7 +7,7 @@ AutoLogin is a headless ZenithProxy plugin for opt-in Minecraft server password 
 | 26.3.0 | 3.8.2 | `AutoLogin-0.1.0+26.3.0.jar` |
 | 1.21.11 | 3.4.7 | `AutoLogin-0.1.0+1.21.11.jar` |
 
-Use Java 25 and a filesystem that supports POSIX permissions. Match the JAR to your ZenithProxy runtime. The native Zenith release channel does not load plugin JARs. AutoLogin's opt-in native build bundles the plugin into a separate 26.3.0 executable at compile time; see [TESTING.md](TESTING.md) for its build command and verification status.
+Use Java 25 and a filesystem that supports POSIX permissions. Match the JAR to your ZenithProxy runtime. The native Zenith release channel does not load plugin JARs. AutoLogin has an opt-in build target for a separate bundled 26.3.0 executable. The shared-host build attempts produced no executable; see [TESTING.md](TESTING.md).
 
 ## Setup
 
@@ -57,6 +57,8 @@ You can use [config.example.json](config.example.json) instead of the commands. 
 Zenith 3.4.7 generates a new UUID on each offline login. To keep a profile across reconnects, opt in to a separate account key such as `offline:ExactZenithName`. AutoLogin selects it only from the original session's locally authenticated offline identity, for the configured endpoint. Names are case-sensitive; a configuration cannot contain two offline spellings that differ only by case. Online authentication still uses its original UUID. If an offline key and a UUID key both match the same session, automation pauses until you remove the duplicate opt-in.
 
 For an existing UUID credential, add the destination offline profile, then run `autologin offline migrate offline:ExactZenithName <host:port>` while the original offline session is connected to that primary endpoint. The terminal command moves only an active credential from that live UUID; it refuses pending/draft sources and occupied destinations. Remove the old UUID profile after the move. If the old random UUID session has already ended, enter the credential locally under the new key instead. Zenith 3.8.2 also supports setting a stable `offlineUUID` in its own configuration.
+
+AutoLogin reads the original vault format and writes the namespaced format on its next vault update. Older builds cannot read the updated format.
 
 ## Security and compatibility
 
