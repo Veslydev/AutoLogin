@@ -1,0 +1,7 @@
+.gradle/
+build/
+run/
+*.jks
+*.key
+*.env
+credentials*.json
