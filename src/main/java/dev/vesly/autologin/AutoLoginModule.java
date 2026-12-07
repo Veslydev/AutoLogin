@@ -9,6 +9,7 @@ import com.zenith.network.client.handler.outgoing.OutgoingChatCommandSignedHandl
 import com.zenith.network.codec.PacketHandlerCodec;
 import com.zenith.network.codec.PacketHandlerStateCodec;
 import io.netty.channel.ChannelFuture;
+import java.io.IOException;
 import net.kyori.adventure.text.Component;
 import org.geysermc.mcprotocollib.network.packet.Packet;
 import org.geysermc.mcprotocollib.protocol.data.ProtocolState;
@@ -169,7 +170,7 @@ final class AutoLoginModule extends Module {
         if (!engine.settings().enabled() || Proxy.getInstance().getClient() != session) return null;
         Upstream existing = upstream;
         if (existing != null && existing.session == session) {
-            return engine.settings().resolve(existing.target) == null ? null : existing;
+            return engine.settings().resolve(existing.target(), existing.offlineTarget()) == null ? null : existing;
         }
         return bind(session);
     }
@@ -177,24 +178,40 @@ final class AutoLoginModule extends Module {
     private synchronized Upstream bind(ClientSession session) {
         if (upstream != null && upstream.session == session) return upstream;
         if (Proxy.getInstance().getClient() != session) return null;
-        var key = identity(session);
-        if (key == null || engine.settings().resolve(key) == null) return null;
-        upstream = new Upstream(session, key);
+        var identity = identity(session);
+        if (identity == null || engine.settings().resolve(identity.original(), identity.offline()) == null) return null;
+        upstream = new Upstream(session, identity);
         return upstream;
     }
 
-    static ProfileKey currentTarget() {
+    static LocalIdentity currentIdentity() {
         var session = Proxy.getInstance().getClient();
-        return session != null && session.getChannel() != null && session.getChannel().isActive() ? identity(session) : null;
+        return active(session) ? identity(session) : null;
     }
 
-    private static ProfileKey identity(ClientSession session) {
+    static boolean migrateOffline(AuthEngine engine, ProfileKey destination) throws IOException {
+        var session = Proxy.getInstance().getClient();
+        if (!active(session)) return false;
+        LocalIdentity bound = identity(session);
+        if (bound == null || !destination.equals(bound.offline())) return false;
+        return engine.migrateOffline(bound.original(), destination, () -> active(session));
+    }
+
+    private static LocalIdentity identity(ClientSession session) {
         if (session.getProfile() == null || session.getProfile().getId() == null) return null;
         try {
-            return new ProfileKey(session.getProfile().getId(), new ProfileKey.Endpoint(session.getHost(), session.getPort()));
+            // In both pinned releases Authenticator captures null only on its OFFLINE branch.
+            // ClientSession's original access token and profile are final. Do not consult mutable CONFIG or the server profile cache.
+            return LocalIdentity.capture(session.getProfile().getId(), session.getProfile().getName(), session.getAccessToken() == null,
+                new ProfileKey.Endpoint(session.getHost(), session.getPort()));
         } catch (IllegalArgumentException invalidEndpoint) {
             return null;
         }
+    }
+
+    private static boolean active(ClientSession session) {
+        return session != null && Proxy.getInstance().getClient() == session
+            && session.getChannel() != null && session.getChannel().isActive() && !session.isDisconnected();
     }
 
     private synchronized void forget(Upstream previous) {
@@ -203,19 +220,19 @@ final class AutoLoginModule extends Module {
 
     private final class Upstream implements AuthEngine.Connection {
         private final ClientSession session;
-        private final ProfileKey target;
+        private final LocalIdentity identity;
         private volatile boolean closing;
 
-        Upstream(ClientSession session, ProfileKey target) {
+        Upstream(ClientSession session, LocalIdentity identity) {
             this.session = session;
-            this.target = target;
+            this.identity = identity;
         }
 
-        @Override public ProfileKey target() { return target; }
+        @Override public ProfileKey target() { return identity.original(); }
+        @Override public ProfileKey offlineTarget() { return identity.offline(); }
 
         @Override public boolean current() {
-            return !closing && upstream == this && Proxy.getInstance().getClient() == session
-                && session.getChannel() != null && session.getChannel().isActive();
+            return !closing && upstream == this && active(session);
         }
 
         @Override public boolean ready(Rules.Phase phase) {

@@ -1,0 +1,8 @@
+{
+  "reflection": [
+    {"type": "dev.vesly.autologin.AutoLogin", "methods": [{"name": "<init>", "parameterTypes": []}]}
+  ],
+  "resources": [
+    {"glob": "zenithproxy.plugin.json"}
+  ]
+}

@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 import static dev.vesly.autologin.Rules.*;
@@ -22,10 +23,11 @@ final class AuthEngine {
     static final int WINDOW_MS = 30_000;
     enum Manual { DRAFT, PENDING }
     enum Status { IDLE, EXPECTING, AWAITING_RESULT, LOCAL_INPUT_NEEDED, UNSUPPORTED_DIALOG, PACKET_LOGGING,
-        EXTERNAL_SUBMISSION, OUTCOME_UNKNOWN, REJECTED, VERIFIED, VAULT_UNAVAILABLE }
+        EXTERNAL_SUBMISSION, OUTCOME_UNKNOWN, REJECTED, VERIFIED, VAULT_UNAVAILABLE, LOCAL_INPUT_CHANGED }
 
     interface Connection {
         ProfileKey target();
+        default ProfileKey offlineTarget() { return null; }
         boolean current();
         boolean ready(Phase phase);
         boolean packetLogging();
@@ -40,6 +42,7 @@ final class AuthEngine {
         Phase phase;
         Phase lastSentPhase;
         Ticket ticket;
+        Authorization authorization;
         Flight flight;
         boolean failed;
         boolean enteredGame;
@@ -47,9 +50,16 @@ final class AuthEngine {
         Status status = Status.IDLE;
 
         Session(Connection connection) { this.connection = connection; }
+
+        void clearTicket() {
+            ticket = null;
+            authorization = null;
+        }
     }
 
     private record Ticket(ProfileKey key, Settings.Profile profile, Prompt prompt, long deadline) {}
+    private record Authorization(Manual source, Vault.Entry entry) {}
+    record Expected(ProfileKey key, Action action, Phase phase) {}
     private record Flight(Ticket ticket, Vault.Entry vaultBefore, Vault.Secret candidate, boolean promote, long deadline) {
         @Override public String toString() { return "[redacted auth attempt]"; }
     }
@@ -73,7 +83,7 @@ final class AuthEngine {
     synchronized void replace(Settings replacement) {
         settings = replacement;
         if (session != null) {
-            session.ticket = null;
+            session.clearTicket();
             session.flight = null;
             session.status = Status.IDLE;
         }
@@ -84,7 +94,7 @@ final class AuthEngine {
     }
 
     private void discard() {
-        session.ticket = null;
+        session.clearTicket();
         session.flight = null;
         session.echoValues.clear();
         session = null;
@@ -98,6 +108,20 @@ final class AuthEngine {
     synchronized Phase lastSentPhase() {
         disconnect();
         return session == null ? null : session.lastSentPhase;
+    }
+
+    synchronized Expected expected() {
+        disconnect();
+        Ticket ticket = session == null ? null : session.ticket;
+        return ticket == null || expired(ticket.deadline) ? null : new Expected(ticket.key, ticket.prompt.action(), ticket.prompt.phase());
+    }
+
+    synchronized boolean migrateOffline(ProfileKey original, ProfileKey destination, BooleanSupplier current) throws IOException {
+        disconnect();
+        if (!settings.profiles().containsKey(destination) || session != null && session.flight != null) return false;
+        if (!vault.moveOffline(original, destination, current)) return false;
+        if (session != null) session.clearTicket();
+        return true;
     }
 
     synchronized boolean echo(Connection connection, String text) {
@@ -115,7 +139,7 @@ final class AuthEngine {
 
     private void phase(Session state, Phase phase) {
         if (state.phase == phase) return;
-        state.ticket = null;
+        state.clearTicket();
         state.dialogOpen = false;
         if (state.phase == Phase.GAME) {
             state.flight = null;
@@ -133,7 +157,7 @@ final class AuthEngine {
         phase(state, phase);
         state.dialogOpen = false;
         boolean cancelled = state.ticket != null && state.ticket.prompt.route() != Prompt.Route.CHAT;
-        if (cancelled) state.ticket = null;
+        if (cancelled) state.clearTicket();
         if (state.flight == null && (cancelled || state.status == Status.UNSUPPORTED_DIALOG)) state.status = Status.IDLE;
     }
 
@@ -141,24 +165,24 @@ final class AuthEngine {
         Session state = state(connection);
         if (state == null) return;
         phase(state, phase);
-        ProfileKey key = settings.resolve(connection.target());
+        ProfileKey key = configuredKey(connection);
         if (key == null || phase == Phase.CONFIGURATION && state.enteredGame) return;
         Settings.Profile profile = settings.profiles().get(key);
         state.dialogOpen = true;
         if (prompt == null || prompt.phase() != phase || !profile.authmeDialogs()) {
-            state.ticket = null;
+            state.clearTicket();
             if (state.flight == null) state.status = Status.UNSUPPORTED_DIALOG;
             return;
         }
         if (state.ticket != null && !state.ticket.prompt.equals(prompt)) {
-            state.ticket = null;
+            state.clearTicket();
             if (state.flight == null) state.status = Status.IDLE;
         }
         offer(state, key, profile, prompt);
     }
 
     synchronized void systemMessage(Connection connection, String text) {
-        ProfileKey key = settings.resolve(connection.target());
+        ProfileKey key = configuredKey(connection);
         if (key == null || text == null) return;
         Settings.Profile profile = settings.profiles().get(key);
         Signal signal = profile.triggers().get(text);
@@ -167,12 +191,8 @@ final class AuthEngine {
         if (state == null) return;
         phase(state, Phase.GAME);
         switch (signal) {
-            case LOGIN_PROMPT -> offerChat(state, key, profile, Action.LOGIN);
-            case REGISTER_PROMPT -> {
-                boolean mismatchedPreset = profile.registerLayout() != Layout.PASSWORD_CONFIRM
-                    && Rules.preset(profile.preset()).stream().anyMatch(trigger -> trigger.text().equals(text));
-                if (!mismatchedPreset) offerChat(state, key, profile, Action.REGISTER);
-            }
+            case LOGIN_PROMPT -> offerChat(state, key, profile, Action.LOGIN, text);
+            case REGISTER_PROMPT -> offerChat(state, key, profile, Action.REGISTER, text);
             case LOGIN_SUCCESS -> success(state, Action.LOGIN);
             case REGISTER_SUCCESS -> success(state, Action.REGISTER);
             case FAILURE -> reject(state);
@@ -181,7 +201,7 @@ final class AuthEngine {
 
     synchronized void disconnectedWithMessage(Connection connection, String text) {
         if (session == null || session.connection != connection || text == null) return;
-        ProfileKey key = settings.resolve(connection.target());
+        ProfileKey key = configuredKey(connection);
         if (key != null && settings.profiles().get(key).triggers().get(text) == Signal.FAILURE) reject(session);
     }
 
@@ -192,14 +212,20 @@ final class AuthEngine {
             rejected.put(flight.ticket.key, fingerprint(flight.candidate.password()));
             if (rejected.size() > 256) rejected.remove(rejected.keySet().iterator().next());
         }
-        state.ticket = null;
+        state.clearTicket();
         state.flight = null;
         state.failed = true;
         state.status = Status.REJECTED;
     }
 
-    private void offerChat(Session state, ProfileKey key, Settings.Profile profile, Action action) {
+    private void offerChat(Session state, ProfileKey key, Settings.Profile profile, Action action, String text) {
         if (!state.dialogOpen && (state.ticket == null || state.ticket.prompt.route() == Prompt.Route.CHAT)) {
+            if (state.ticket != null && state.ticket.prompt.action() != action) state.clearTicket();
+            if (Rules.preset(profile.preset()).stream().anyMatch(trigger -> trigger.text().equals(text))) {
+                boolean matchingCommand = action == Action.LOGIN ? profile.loginCommand().equals("login")
+                    : profile.registerCommand().equals("register") && profile.registerLayout() == Layout.PASSWORD_CONFIRM;
+                if (!matchingCommand) return;
+            }
             offer(state, key, profile, Prompt.chat(profile, action));
         }
     }
@@ -210,51 +236,74 @@ final class AuthEngine {
         // Only an explicit login prompt can follow an in-flight registration, and still needs verified registration.
         if (state.flight != null && (state.flight.ticket.prompt.action() != Action.REGISTER || prompt.action() != Action.LOGIN)) return;
         var ticket = new Ticket(key, profile, prompt, deadline());
+        state.clearTicket();
         state.ticket = ticket;
         state.status = Status.EXPECTING;
         state.connection.schedule(WINDOW_MS, () -> expire(state, ticket));
-        if (state.flight == null) queue(state, ticket, null);
+        if (state.flight == null) queue(state, ticket, false);
     }
 
     private synchronized void expire(Session state, Ticket ticket) {
         if (session == state && state.ticket == ticket) {
-            state.ticket = null;
+            state.clearTicket();
             state.status = state.flight == null ? Status.OUTCOME_UNKNOWN : Status.AWAITING_RESULT;
         }
     }
 
     private synchronized void expireFlight(Session state, Ticket ticket) {
         if (session == state && state.flight != null && state.flight.ticket == ticket) {
-            state.ticket = null;
+            state.clearTicket();
             state.flight = null;
             state.failed = true;
             state.status = Status.OUTCOME_UNKNOWN;
         }
     }
 
-    synchronized boolean manual(Manual source) {
+    synchronized boolean manual(Manual source, ProfileKey key, Action action) {
         Session state = session;
-        if (state == null || state.ticket == null || state.flight != null || !state.ticket.profile.autosave()
-            || !state.connection.current() || expired(state.ticket.deadline)) return false;
-        queue(state, state.ticket, source);
-        return true;
+        if (state == null || state.ticket == null || state.authorization != null) return false;
+        Ticket ticket = state.ticket;
+        if (!ticket.key.equals(key) || ticket.prompt.action() != action || !ticket.profile.autosave()
+            || !valid(state, ticket) || state.connection.packetLogging()) return false;
+        try {
+            Vault.Entry entry = vault.get(key);
+            if (ticket.prompt.bind(candidate(entry, ticket, source)) == null) return false;
+            if (!valid(state, ticket)) return false;
+            state.authorization = new Authorization(source, entry);
+            queue(state, ticket, true);
+            return true;
+        } catch (IOException | RuntimeException failure) {
+            state.clearTicket();
+            state.status = Status.VAULT_UNAVAILABLE;
+            return false;
+        }
     }
 
-    private void queue(Session state, Ticket ticket, Manual source) {
-        state.connection.schedule(source == null ? ticket.profile.delayMs() : 0, () -> submit(state, ticket, source));
+    private void queue(Session state, Ticket ticket, boolean authorized) {
+        state.connection.schedule(authorized ? 0 : ticket.profile.delayMs(), () -> submit(state, ticket, authorized));
     }
 
-    private synchronized void submit(Session state, Ticket ticket, Manual manual) {
+    private synchronized void submit(Session state, Ticket ticket, boolean authorized) {
         if (!valid(state, ticket)) return;
+        Authorization authorization = state.authorization;
+        if (authorized != (authorization != null)) return;
         if (state.connection.packetLogging()) {
+            state.clearTicket();
             state.status = Status.PACKET_LOGGING;
             return;
         }
+        state.authorization = null;
+        Manual manual = authorization == null ? null : authorization.source;
         try {
             Vault.Entry entry = vault.get(ticket.key);
+            if (authorization != null && !authorization.entry.equals(entry)) {
+                state.clearTicket();
+                state.status = Status.LOCAL_INPUT_CHANGED;
+                return;
+            }
             var prompt = ticket.prompt;
             boolean register = prompt.action() == Action.REGISTER;
-            Vault.Secret candidate = candidate(entry, prompt, manual);
+            Vault.Secret candidate = candidate(entry, ticket, manual);
             byte[] lastRejected = rejected.get(ticket.key);
             if (manual == null && !register && lastRejected != null && candidate != null && candidate.password() != null
                 && Arrays.equals(lastRejected, fingerprint(candidate.password()))) {
@@ -272,37 +321,54 @@ final class AuthEngine {
                 Vault.Entry original = entry;
                 Vault.Entry prepared = new Vault.Entry(entry.active(), generated ? candidate : entry.pending(),
                     manual == Manual.DRAFT ? null : entry.draft());
-                entry = vault.update(ticket.key, existing -> existing.equals(original) ? prepared : existing);
-                if (!entry.equals(prepared)) {
-                    state.status = Status.LOCAL_INPUT_NEEDED;
+                boolean[] changed = {false};
+                entry = vault.update(ticket.key, existing -> {
+                    if (!existing.equals(original) || !valid(state, ticket) || state.connection.packetLogging()) return existing;
+                    changed[0] = true;
+                    return prepared;
+                });
+                if (!changed[0]) {
+                    if (authorized) state.clearTicket();
+                    state.status = Status.LOCAL_INPUT_CHANGED;
                     return;
                 }
             }
-            if (!valid(state, ticket) || state.connection.packetLogging()) return;
-            state.attempted.add(prompt.action());
-            state.ticket = null;
-            var flight = new Flight(ticket, entry, candidate, generated || manual != null, deadline());
-            state.flight = flight;
-            rememberEcho(state, prompt, candidate);
-            if (!state.connection.send(submission)) {
-                state.flight = null;
-                state.failed = true;
-                state.status = Status.OUTCOME_UNKNOWN;
-                return;
+            Flight flight = new Flight(ticket, entry, candidate, generated || manual != null, deadline());
+            if (!vault.whenCurrent(ticket.key, entry, () -> dispatch(state, flight, submission)) && state.ticket == ticket) {
+                state.clearTicket();
+                state.status = Status.LOCAL_INPUT_CHANGED;
             }
-            state.lastSentPhase = prompt.phase();
-            if (prompt.route() == Prompt.Route.DIALOG_COMMAND) state.dialogOpen = false;
-            state.status = Status.AWAITING_RESULT;
-            state.connection.schedule(WINDOW_MS, () -> expireFlight(state, ticket));
         } catch (IOException | RuntimeException failure) {
             state.flight = null;
-            state.ticket = null;
+            state.clearTicket();
             state.failed = true;
             state.status = Status.VAULT_UNAVAILABLE;
         }
     }
 
-    private static Vault.Secret candidate(Vault.Entry entry, Prompt prompt, Manual manual) {
+    private boolean dispatch(Session state, Flight flight, Prompt.Submission submission) {
+        Ticket ticket = flight.ticket;
+        if (!valid(state, ticket) || state.connection.packetLogging()) return false;
+        Prompt prompt = ticket.prompt;
+        state.attempted.add(prompt.action());
+        state.clearTicket();
+        state.flight = flight;
+        rememberEcho(state, prompt, flight.candidate);
+        if (!state.connection.send(submission)) {
+            state.flight = null;
+            state.failed = true;
+            state.status = Status.OUTCOME_UNKNOWN;
+            return false;
+        }
+        state.lastSentPhase = prompt.phase();
+        if (prompt.route() == Prompt.Route.DIALOG_COMMAND) state.dialogOpen = false;
+        state.status = Status.AWAITING_RESULT;
+        state.connection.schedule(WINDOW_MS, () -> expireFlight(state, ticket));
+        return true;
+    }
+
+    private static Vault.Secret candidate(Vault.Entry entry, Ticket ticket, Manual manual) {
+        Prompt prompt = ticket.prompt;
         if (manual == Manual.DRAFT) return entry.draft();
         if (manual == Manual.PENDING) return prompt.action() == Action.LOGIN ? entry.pending() : null;
         if (entry.draft() != null) return null;
@@ -310,52 +376,65 @@ final class AuthEngine {
         if (entry.pending() != null || entry.active() != null && entry.active().password() != null) return null;
         String email = entry.active() == null ? null : entry.active().email();
         if (prompt.layout().email() && email == null) return null;
-        return new Vault.Secret(prompt.layout().password() ? Vault.generatePassword() : null, email);
+        // OpeNLogin 2.0.0-alpha.0 rejects lengths greater than or equal to its default maximum of 15.
+        int length = ticket.profile.preset() == Preset.OPENLOGIN_EN && prompt.route() == Prompt.Route.CHAT ? 14 : 24;
+        return new Vault.Secret(prompt.layout().password() ? Vault.generatePassword(length) : null, email);
     }
 
     private boolean valid(Session state, Ticket ticket) {
         return session == state && state.ticket == ticket && state.flight == null && !state.failed
             && !state.attempted.contains(ticket.prompt.action()) && !expired(ticket.deadline)
-            && state.connection.current() && state.connection.ready(ticket.prompt.phase());
+            && state.connection.current() && state.connection.ready(ticket.prompt.phase())
+            && ticket.key.equals(configuredKey(state.connection));
     }
+
+    private ProfileKey configuredKey(Connection connection) { return settings.resolve(connection.target(), connection.offlineTarget()); }
 
     private void success(Session state, Action action) {
         Flight flight = state.flight;
-        if (flight == null || flight.ticket.prompt.action() != action || expired(flight.deadline)) return;
+        if (flight == null || flight.ticket.prompt.action() != action || expired(flight.deadline) || !state.connection.current()) return;
         state.flight = null;
         if (flight.promote) {
             try {
                 Vault.Entry prior = flight.vaultBefore;
                 Vault.Entry result = vault.update(flight.ticket.key, current -> {
-                    if (!Objects.equals(prior.active(), current.active()) || !Objects.equals(prior.pending(), current.pending())) return current;
+                    if (!state.connection.current() || expired(flight.deadline) || !flight.ticket.key.equals(configuredKey(state.connection))
+                        || !Objects.equals(prior.active(), current.active()) || !Objects.equals(prior.pending(), current.pending())) return current;
                     var pending = Objects.equals(flight.candidate, current.pending()) ? null : current.pending();
                     return new Vault.Entry(flight.candidate, pending, current.draft());
                 });
                 if (!Objects.equals(result.active(), flight.candidate)) {
-                    state.ticket = null;
+                    state.clearTicket();
                     state.status = Status.OUTCOME_UNKNOWN;
                     return;
                 }
             } catch (IOException | RuntimeException failure) {
-                state.ticket = null;
+                state.clearTicket();
                 state.status = Status.VAULT_UNAVAILABLE;
                 return;
             }
         }
         state.status = Status.VERIFIED;
-        if (state.ticket != null && state.ticket.prompt.action() == Action.LOGIN) queue(state, state.ticket, null);
+        if (state.ticket != null && state.ticket.prompt.action() == Action.LOGIN) queue(state, state.ticket, false);
     }
 
     synchronized void external(Connection connection, Phase phase, String actionOrCommand, boolean custom) {
         if (session == null || session.connection != connection || !connection.current()) return;
-        Ticket expected = session.ticket == null && session.flight != null ? session.flight.ticket : session.ticket;
-        if (expected == null || expected.prompt.phase() != phase || !expected.prompt.command().equals(actionOrCommand)
-            || (expected.prompt.route() == Prompt.Route.DIALOG_CUSTOM) != custom) return;
+        Ticket expected = session.ticket;
+        if (!matches(expected, phase, actionOrCommand, custom)) {
+            expected = session.flight == null ? null : session.flight.ticket;
+            if (!matches(expected, phase, actionOrCommand, custom)) return;
+        }
         session.attempted.add(expected.prompt.action());
-        session.ticket = null;
+        session.clearTicket();
         session.flight = null;
         session.failed = true;
         session.status = Status.EXTERNAL_SUBMISSION;
+    }
+
+    private static boolean matches(Ticket ticket, Phase phase, String actionOrCommand, boolean custom) {
+        return ticket != null && ticket.prompt.phase() == phase && ticket.prompt.command().equals(actionOrCommand)
+            && (ticket.prompt.route() == Prompt.Route.DIALOG_CUSTOM) == custom;
     }
 
     private static void rememberEcho(Session state, Prompt prompt, Vault.Secret candidate) {

@@ -10,11 +10,11 @@ public final class SecretEditor {
 
     public static void main(String[] args) {
         if (args.length != 3) {
-            System.err.println("Usage: java -jar AutoLogin.jar <put|password|email|draft|clear-active|clear-draft|clear-pending> <account-uuid> <host:port>");
+            System.err.println("Usage: java -jar AutoLogin.jar <put|password|email|draft|clear-active|clear-draft|clear-pending> <uuid|offline:Name> <host:port>");
             System.exit(2);
         }
         try {
-            var key = new ProfileKey(ProfileKey.account(args[1]), ProfileKey.Endpoint.parse(args[2]));
+            var key = new ProfileKey(args[1], ProfileKey.Endpoint.parse(args[2]));
             var vault = new Vault(new PrivateFiles(PrivateFiles.DIRECTORY));
             switch (args[0]) {
                 case "put" -> {

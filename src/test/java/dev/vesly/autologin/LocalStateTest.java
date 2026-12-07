@@ -115,6 +115,85 @@ class LocalStateTest {
         assertThrows(IllegalArgumentException.class, () -> key(UUID, "auth.example.invalid:65536"));
     }
 
+    @Test void explicitOfflineIdentityIsCaseSensitiveScopedAndNeverSelectedForOnlineAuth() {
+        var offline = new ProfileKey("offline:Fixture", KEY.server());
+        var reconnect = LocalIdentity.capture(java.util.UUID.randomUUID(), "Fixture", true, KEY.server());
+        var first = LocalIdentity.capture(ProfileKey.account(UUID), "Fixture", true, KEY.server());
+        var online = LocalIdentity.capture(ProfileKey.account(UUID), "Fixture", false, KEY.server());
+        assertNotEquals(first.original(), reconnect.original());
+        assertEquals(offline, first.offline());
+        assertEquals(offline, reconnect.offline());
+        assertNull(online.offline());
+        assertNotEquals(offline, LocalIdentity.capture(ProfileKey.account(UUID), "fixture", true, KEY.server()).offline());
+        var root = new com.google.gson.JsonObject();
+        root.addProperty("enabled", true);
+        var list = new com.google.gson.JsonArray();
+        root.add("profiles", list);
+        list.add(com.google.gson.JsonParser.parseString("""
+            {"account":"offline:Fixture","server":"auth.example.invalid:25565"}
+            """));
+        Settings settings = Settings.File.parse(root);
+        assertEquals(offline, settings.resolve(reconnect.original(), reconnect.offline()));
+        assertNull(settings.resolve(online.original(), online.offline()));
+        assertNull(settings.resolve(first.original(), offline.at(ProfileKey.Endpoint.parse("auth.example.invalid:25566"))));
+        list.add(com.google.gson.JsonParser.parseString("""
+            {"account":"offline:fixture","server":"auth.example.invalid:25565"}
+            """));
+        assertThrows(IllegalArgumentException.class, () -> Settings.File.parse(root));
+        list.remove(1);
+        var uuidProfile = list.get(0).getAsJsonObject().deepCopy();
+        uuidProfile.addProperty("account", UUID);
+        list.add(uuidProfile);
+        Settings both = Settings.File.parse(root);
+        assertNull(both.resolve(first.original(), first.offline()));
+        assertEquals(KEY, both.resolve(online.original(), online.offline()));
+    }
+
+    @Test void migrationReadsVersionOneAndAtomicallyRefusesCollisionsOrInactiveSource() throws Exception {
+        Path path = temporary.resolve("private");
+        var files = new PrivateFiles(path);
+        var vault = new Vault(files);
+        var clear = new java.io.ByteArrayOutputStream();
+        try (var out = new java.io.DataOutputStream(clear)) {
+            var uuid = ProfileKey.account(UUID);
+            out.writeInt(1);
+            out.writeLong(uuid.getMostSignificantBits());
+            out.writeLong(uuid.getLeastSignificantBits());
+            out.writeUTF(KEY.server().toString());
+            out.writeBoolean(true);
+            out.writeUTF(FIXTURE.password());
+            out.writeUTF(FIXTURE.email());
+            out.writeBoolean(false);
+            out.writeBoolean(false);
+        }
+        byte[] header = {'A', 'L', 'O', 'G', 1};
+        byte[] fixtureKey = new byte[32];
+        byte[] nonce = new byte[12];
+        var cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, new javax.crypto.spec.SecretKeySpec(fixtureKey, "AES"),
+            new javax.crypto.spec.GCMParameterSpec(128, nonce));
+        cipher.updateAAD(header);
+        byte[] encrypted = cipher.doFinal(clear.toByteArray());
+        files.locked(() -> {
+            files.write("vault.key", fixtureKey);
+            files.write("vault.bin", java.nio.ByteBuffer.allocate(header.length + nonce.length + encrypted.length)
+                .put(header).put(nonce).put(encrypted).array());
+            return null;
+        });
+        assertTrue(FIXTURE.equals(vault.get(KEY).active()));
+        var offline = new ProfileKey("offline:Fixture", KEY.server());
+        assertFalse(vault.moveOffline(KEY, offline, () -> false));
+        assertFalse(vault.moveOffline(KEY, offline.at(ProfileKey.Endpoint.parse("auth.example.invalid:25566")), () -> true));
+        vault.update(offline, ignored -> new Vault.Entry(new Vault.Secret("FixtureCollision42", null), null, null));
+        assertFalse(vault.moveOffline(KEY, offline, () -> true));
+        assertTrue(FIXTURE.equals(vault.get(KEY).active()));
+        vault.update(offline, ignored -> Vault.Entry.EMPTY);
+        assertTrue(vault.moveOffline(KEY, offline, () -> true));
+        assertEquals(Vault.Entry.EMPTY, vault.get(KEY));
+        assertTrue(FIXTURE.equals(vault.get(offline).active()));
+        assertEquals(2, Files.readAllBytes(path.resolve("vault.bin"))[4]);
+    }
+
     @Test void terminalCommandTreeHasConfigParityAndCannotBeRunByControllersOrSpectators() throws Exception {
         var files = new PrivateFiles(temporary.resolve("private"));
         var config = new Settings.File(files);
@@ -142,6 +221,9 @@ class LocalStateTest {
         for (var source : new com.zenith.command.api.CommandSource[]{CommandSources.PLAYER, CommandSources.SPECTATOR, CommandSources.DISCORD}) {
             assertThrows(com.mojang.brigadier.exceptions.CommandSyntaxException.class,
                 () -> dispatcher.execute("autologin disable", CommandContext.create("autologin disable", source)));
+            String submit = "autologin submit draft login " + profile;
+            assertThrows(com.mojang.brigadier.exceptions.CommandSyntaxException.class,
+                () -> dispatcher.execute(submit, CommandContext.create(submit, source)));
         }
         assertTrue(engine.settings().enabled());
         for (String command : new String[]{"trigger remove " + profile + " Exact fixture request",

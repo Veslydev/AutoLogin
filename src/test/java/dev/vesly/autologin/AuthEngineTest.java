@@ -238,7 +238,7 @@ class AuthEngineTest {
         tick(300);
         assertTrue(active.sent.isEmpty());
         signal(Signal.LOGIN_PROMPT);
-        assertTrue(engine.manual(AuthEngine.Manual.PENDING));
+        assertTrue(engine.manual(AuthEngine.Manual.PENDING, KEY, Action.LOGIN));
         tick(0);
         assertEquals(1, active.sent.size());
         assertNull(vault.get(KEY).active());
@@ -254,13 +254,13 @@ class AuthEngineTest {
         tick(300);
         assertTrue(active.sent.isEmpty());
         engine.external(active, Phase.GAME, "login", false);
-        assertFalse(engine.manual(AuthEngine.Manual.DRAFT));
+        assertFalse(engine.manual(AuthEngine.Manual.DRAFT, KEY, Action.LOGIN));
         signal(Signal.LOGIN_SUCCESS);
         assertEquals(EXISTING, vault.get(KEY).active());
         assertEquals(DRAFT, vault.get(KEY).draft());
         active = new FakeConnection(KEY);
         signal(Signal.LOGIN_PROMPT);
-        assertTrue(engine.manual(AuthEngine.Manual.DRAFT));
+        assertTrue(engine.manual(AuthEngine.Manual.DRAFT, KEY, Action.LOGIN));
         tick(0);
         assertNull(vault.get(KEY).draft());
         assertEquals(EXISTING, vault.get(KEY).active());
@@ -270,7 +270,7 @@ class AuthEngineTest {
         putDraft();
         active = new FakeConnection(KEY);
         signal(Signal.LOGIN_PROMPT);
-        assertTrue(engine.manual(AuthEngine.Manual.DRAFT));
+        assertTrue(engine.manual(AuthEngine.Manual.DRAFT, KEY, Action.LOGIN));
         tick(0);
         active = new FakeConnection(KEY);
         engine.disconnect();
@@ -282,7 +282,7 @@ class AuthEngineTest {
         setActive(EXISTING);
         putDraft();
         signal(Signal.LOGIN_PROMPT);
-        assertTrue(engine.manual(AuthEngine.Manual.DRAFT));
+        assertTrue(engine.manual(AuthEngine.Manual.DRAFT, KEY, Action.LOGIN));
         tick(0);
         assertTrue(engine.echo(active, "echo " + DRAFT.password()));
         assertFalse(active.sent.getFirst().toString().contains(DRAFT.password()));
@@ -293,7 +293,7 @@ class AuthEngineTest {
         active = new FakeConnection(KEY);
         putDraft();
         signal(Signal.LOGIN_PROMPT);
-        assertTrue(engine.manual(AuthEngine.Manual.DRAFT));
+        assertTrue(engine.manual(AuthEngine.Manual.DRAFT, KEY, Action.LOGIN));
         tick(0);
         signal(Signal.LOGIN_SUCCESS);
         assertEquals(DRAFT, vault.get(KEY).active());
@@ -306,6 +306,94 @@ class AuthEngineTest {
         assertEquals(AuthEngine.Status.PACKET_LOGGING, engine.status());
         assertEquals(Vault.Entry.EMPTY, vault.get(KEY));
         assertTrue(active.sent.isEmpty());
+    }
+
+    @Test void authorizationBindsTheDraftRevisionActionProfileAndCurrentPrompt() throws Exception {
+        putDraft();
+        signal(Signal.LOGIN_PROMPT);
+        assertFalse(engine.manual(AuthEngine.Manual.DRAFT, KEY, Action.REGISTER));
+        assertFalse(engine.manual(AuthEngine.Manual.DRAFT, key(UUID.randomUUID(), KEY.server().toString()), Action.LOGIN));
+        assertFalse(engine.manual(AuthEngine.Manual.DRAFT, KEY.at(ProfileKey.Endpoint.parse("auth.example.invalid:25566")), Action.LOGIN));
+        assertTrue(engine.manual(AuthEngine.Manual.DRAFT, KEY, Action.LOGIN));
+        assertFalse(engine.manual(AuthEngine.Manual.DRAFT, KEY, Action.LOGIN));
+        vault.update(KEY, e -> new Vault.Entry(null, null, EXISTING));
+        tick(0);
+        assertEquals(AuthEngine.Status.LOCAL_INPUT_CHANGED, engine.status());
+        assertTrue(active.sent.isEmpty());
+        assertEquals(EXISTING, vault.get(KEY).draft());
+        signal(Signal.LOGIN_PROMPT);
+        assertTrue(engine.manual(AuthEngine.Manual.DRAFT, KEY, Action.LOGIN));
+        FakeConnection old = active;
+        active = new FakeConnection(KEY);
+        signal(Signal.LOGIN_PROMPT);
+        tick(0);
+        assertTrue(old.sent.isEmpty());
+        assertTrue(active.sent.isEmpty());
+        tick(AuthEngine.WINDOW_MS);
+        assertFalse(engine.manual(AuthEngine.Manual.DRAFT, KEY, Action.LOGIN));
+        assertEquals(EXISTING, vault.get(KEY).draft());
+        assertNull(vault.get(KEY).active());
+    }
+
+    @Test void competingRegistrationInvalidatesFlightEvenAfterServerOffersLogin() throws Exception {
+        signal(Signal.REGISTER_PROMPT);
+        tick(300);
+        assertNotNull(vault.get(KEY).pending());
+        signal(Signal.LOGIN_PROMPT);
+        engine.external(active, Phase.GAME, "register", false);
+        signal(Signal.REGISTER_SUCCESS);
+        assertEquals(AuthEngine.Status.EXTERNAL_SUBMISSION, engine.status());
+        assertNull(vault.get(KEY).active());
+        assertNotNull(vault.get(KEY).pending());
+    }
+
+    @Test void turningOnPacketLoggingCancelsAuthorizationWithoutConsumingDraft() throws Exception {
+        putDraft();
+        signal(Signal.LOGIN_PROMPT);
+        assertTrue(engine.manual(AuthEngine.Manual.DRAFT, KEY, Action.LOGIN));
+        active.packetLogging = true;
+        tick(0);
+        assertEquals(AuthEngine.Status.PACKET_LOGGING, engine.status());
+        assertEquals(DRAFT, vault.get(KEY).draft());
+        assertTrue(active.sent.isEmpty());
+    }
+
+    @Test void sourcePresetsUseOnlyLiteralSystemPromptsAndTheDocumentedDefaultCommands() throws Exception {
+        var loginText = Map.of(Preset.OPENLOGIN_EN, "Use the command /login <password>",
+            Preset.LIBRELOGIN_EN, "Please login using: /login <password> [2fa_code]",
+            Preset.LIMBOAUTH_EN, "LimboAuth >> Please, login using /login <password>, you have 3 attempts.");
+        setActive(EXISTING);
+        for (var fixture : loginText.entrySet()) {
+            active = new FakeConnection(KEY);
+            var preset = fixture.getKey();
+            var triggers = signals(preset);
+            var profile = new Settings.Profile(true, true, false, false, 300, preset, "login", "register",
+                Layout.PASSWORD_CONFIRM, java.util.List.of(), triggers);
+            engine.replace(new Settings(true, Map.of(KEY, profile), Map.of()));
+            var message = net.kyori.adventure.text.Component.text(fixture.getValue());
+            chat(RawMessages.trigger(new org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundSystemChatPacket(message, true)));
+            chat("<player> " + fixture.getValue());
+            tick(300);
+            assertTrue(active.sent.isEmpty());
+            chat(RawMessages.trigger(new org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundSystemChatPacket(message, false)));
+            tick(300);
+            assertEquals(1, active.sent.size());
+            assertTrue(("login " + EXISTING.password()).equals(active.sent.getFirst().command()));
+        }
+        active = new FakeConnection(KEY);
+        var preset = Preset.OPENLOGIN_EN;
+        var custom = new java.util.HashMap<>(signals(preset));
+        custom.put("Use the locally configured login command", Signal.LOGIN_PROMPT);
+        var profile = new Settings.Profile(true, false, false, false, 300, preset, "fixture_login", "register",
+            Layout.PASSWORD_CONFIRM, java.util.List.of(), custom);
+        engine.replace(new Settings(true, Map.of(KEY, profile), Map.of()));
+        chat(loginText.get(preset));
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+        chat("Use the locally configured login command");
+        tick(300);
+        assertEquals(1, active.sent.size());
+        assertTrue(("fixture_login " + EXISTING.password()).equals(active.sent.getFirst().command()));
     }
 
     private record Task(long time, long order, Runnable run) {}
