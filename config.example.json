@@ -1,0 +1,20 @@
+{
+  "enabled": false,
+  "profiles": [
+    {
+      "account": "00000000-0000-0000-0000-000000000000",
+      "server": "minecraft.example.invalid:25565",
+      "login": false,
+      "register": false,
+      "autosave": false,
+      "authmeDialogs": false,
+      "delayMs": 300,
+      "preset": "NONE",
+      "loginCommand": "login",
+      "registerCommand": "register",
+      "registerLayout": "PASSWORD_CONFIRM",
+      "aliases": [],
+      "triggers": []
+    }
+  ]
+}

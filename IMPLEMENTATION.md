@@ -1,4 +1,4 @@
-# ZenithProxyAutoLogin: implementation brief
+# AutoLogin: implementation brief
 
 Goal: clientless, account-scoped, opt-in password authentication utility for ZenithProxy. Original implementation, not a Fabric port. Primary target ZenithProxy 3.8.2 + MC 26.3.0, separate 1.21.11 build if upstream artifacts available, native image optional and separately verified. Existing PearlPlus-ng project is a reference only; do not modify it.
 

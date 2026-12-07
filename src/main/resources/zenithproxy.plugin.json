@@ -1,0 +1,10 @@
+{
+  "entrypoint": "dev.vesly.autologin.AutoLogin",
+  "id": "autologin",
+  "version": "${version}",
+  "description": "Opt-in, account-scoped Minecraft server authentication.",
+  "url": "https://github.com/Veslydev/AutoLogin",
+  "authors": ["Veslydev"],
+  "mcVersions": ["${mc}"],
+  "mixins": []
+}

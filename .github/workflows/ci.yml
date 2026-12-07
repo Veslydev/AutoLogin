@@ -1,0 +1,45 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mc: '26.3.0'
+            zenith: '3.8.2'
+            sha256: f18eca7ee9f7fc3dc606f6126cd30a01c077dcd1624b77a25a21d8194e21e20d
+          - mc: '1.21.11'
+            zenith: '3.4.7'
+            sha256: e3ea582a0af9fbe01eb8c7e468f8be7edc7b1a8d2e409c3d545381b04dc46682
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: '25.0.5+8'
+      - name: Verify with the published Zenith JVM release
+        env:
+          MC: ${{ matrix.mc }}
+          ZENITH: ${{ matrix.zenith }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          runtime="$RUNNER_TEMP/ZenithProxy.jar"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/rfresh2/ZenithProxy/releases/download/${ZENITH}%2Bjava.${MC}/ZenithProxy.jar" -o "$runtime"
+          printf '%s  %s\n' "$SHA256" "$runtime" | sha256sum --check --strict
+          ./gradlew --no-daemon -Pmc="$MC" -PzenithRuntimeJar="$runtime" build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: AutoLogin-${{ matrix.mc }}
+          path: build/libs/AutoLogin-*+${{ matrix.mc }}.jar
+          if-no-files-found: error
+          retention-days: 7

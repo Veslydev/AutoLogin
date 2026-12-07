@@ -1,0 +1,365 @@
+package dev.vesly.autologin;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
+import static dev.vesly.autologin.Rules.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class AuthEngineTest {
+    private static final UUID ACCOUNT = UUID.fromString("12345678-1234-4321-8234-123456789abc");
+    private static final ProfileKey KEY = key(ACCOUNT, "auth.example.invalid:25565");
+    private static final Vault.Secret EXISTING = new Vault.Secret("FixtureAlpha457", null);
+    private static final Vault.Secret DRAFT = new Vault.Secret("FixtureBeta021", "fixture@example.invalid");
+    private static final Map<String, Signal> EN = signals(Preset.AUTHME_EN);
+
+    @TempDir Path temporary;
+    private Vault vault;
+    private AuthEngine engine;
+    private FakeConnection active;
+    private long millis;
+    private long order;
+    private final PriorityQueue<Task> tasks = new PriorityQueue<>(Comparator.comparingLong(Task::time).thenComparingLong(Task::order));
+
+    @BeforeEach void setup() {
+        vault = new Vault(new PrivateFiles(temporary.resolve("private")));
+        engine = new AuthEngine(vault, () -> TimeUnit.MILLISECONDS.toNanos(millis));
+        active = new FakeConnection(KEY);
+        engine.replace(settings(true, true, true, Layout.PASSWORD_CONFIRM, EN, Map.of()));
+    }
+
+    @Test void exactRawPromptDeduplicatesAndWrongPasswordNeverRetries() throws Exception {
+        setActive(EXISTING);
+        chat("<somebody> " + value(EN, Signal.LOGIN_PROMPT));
+        chat("Please use /login now");
+        chat(value(EN, Signal.LOGIN_PROMPT) + " ");
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+        signal(Signal.LOGIN_PROMPT);
+        signal(Signal.LOGIN_PROMPT);
+        tick(299);
+        assertTrue(active.sent.isEmpty());
+        tick(1);
+        assertEquals(1, active.sent.size());
+        assertTrue(active.sent.getFirst().command().equals("login " + EXISTING.password()));
+        chat("Wrong password!");
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        assertEquals(AuthEngine.Status.REJECTED, engine.status());
+        assertEquals(EXISTING, vault.get(KEY).active());
+        active = new FakeConnection(KEY);
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+        assertEquals(AuthEngine.Status.REJECTED, engine.status());
+        setActive(DRAFT);
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertTrue(active.sent.isEmpty(), "A replaced credential must wait for a new prompt window or explicit local submission");
+        active = new FakeConnection(KEY);
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        assertTrue(active.sent.getFirst().command().equals("login " + DRAFT.password()));
+        engine.disconnectedWithMessage(active, "Wrong password!");
+        active = new FakeConnection(KEY);
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+    }
+
+    @Test void turkishPresetDoesNotDependOnChatSchema() throws Exception {
+        setActive(EXISTING);
+        var tr = signals(Preset.AUTHME_TR);
+        engine.replace(settings(true, true, true, Layout.PASSWORD_CONFIRM, tr, Map.of()));
+        signal(Signal.LOGIN_PROMPT); // English fixture does not match this server.
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+        chat(value(tr, Signal.LOGIN_PROMPT));
+        tick(300);
+        assertEquals(1, active.sent.size());
+    }
+
+    @Test void gameDialogClearAfterVerifiedLoginKeepsTheOutcome() throws Exception {
+        setActive(EXISTING);
+        var form = Dialogs.parse(Phase.GAME, DialogFixtures.wire(DialogFixtures.game("login $(password)", "password")));
+        engine.dialog(active, Phase.GAME, form);
+        tick(300);
+        signal(Signal.LOGIN_SUCCESS);
+        engine.clear(active, Phase.GAME);
+        assertEquals(Phase.GAME, engine.lastSentPhase());
+        assertEquals(AuthEngine.Status.VERIFIED, engine.status());
+    }
+
+    @Test void unknownAccountPortAndSubdomainCannotSendOrMakePendingCredentials() throws Exception {
+        for (ProfileKey unknown : new ProfileKey[]{key(UUID.randomUUID(), KEY.server().toString()),
+            key(ACCOUNT, "auth.example.invalid:25566"), key(ACCOUNT, "other.auth.example.invalid:25565"),
+            key(ACCOUNT, "127.0.0.1:25565")}) {
+            active = new FakeConnection(unknown);
+            signal(Signal.LOGIN_PROMPT);
+            signal(Signal.REGISTER_PROMPT);
+            tick(300);
+            assertTrue(active.sent.isEmpty());
+            assertEquals(Vault.Entry.EMPTY, vault.get(unknown));
+        }
+        assertEquals(Vault.Entry.EMPTY, vault.get(KEY));
+    }
+
+    @Test void explicitAliasIsAccountAndPortScoped() throws Exception {
+        setActive(EXISTING);
+        ProfileKey alias = key(ACCOUNT, "alias.example.invalid:29999");
+        engine.replace(settings(true, true, true, Layout.PASSWORD_CONFIRM, EN, Map.of(alias, KEY)));
+        active = new FakeConnection(alias);
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        assertEquals(Vault.Entry.EMPTY, vault.get(alias));
+        active = new FakeConnection(key(UUID.randomUUID(), alias.server().toString()));
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+    }
+
+    @Test void reloadDisablePhaseChangeAndNewConnectionInvalidateDelayedWork() throws Exception {
+        setActive(EXISTING);
+        signal(Signal.LOGIN_PROMPT);
+        engine.replace(Settings.OFF);
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+        var config = settings(true, true, true, Layout.PASSWORD_CONFIRM, EN, Map.of());
+        engine.replace(config);
+        signal(Signal.LOGIN_PROMPT);
+        engine.replace(config);
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+        signal(Signal.LOGIN_PROMPT);
+        active.phase = Phase.CONFIGURATION;
+        engine.advance(active, active.phase);
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+        active.phase = Phase.GAME;
+        signal(Signal.LOGIN_PROMPT);
+        FakeConnection old = active;
+        active = new FakeConnection(KEY);
+        engine.disconnect();
+        tick(300);
+        assertTrue(old.sent.isEmpty());
+        assertTrue(active.sent.isEmpty());
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+    }
+
+    @Test void doesNotActOnClearedUnknownOrReplacingIneligibleDialog() throws Exception {
+        setActive(EXISTING);
+        engine.replace(settings(true, false, false, Layout.PASSWORD_CONFIRM, EN, Map.of()));
+        active.phase = Phase.CONFIGURATION;
+        var login = Dialogs.parse(active.phase, DialogFixtures.wire(DialogFixtures.config(Dialogs.LOGIN_ID, "password")));
+        engine.dialog(active, active.phase, login);
+        engine.clear(active, active.phase);
+        tick(300);
+        engine.dialog(active, active.phase, login);
+        engine.dialog(active, active.phase, null);
+        tick(300);
+        engine.dialog(active, active.phase, login);
+        var other = Dialogs.parse(active.phase, DialogFixtures.wire(DialogFixtures.config(Dialogs.REGISTER_ID, "password")));
+        engine.dialog(active, active.phase, other);
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+    }
+
+    @Test void registersThenLogsInOnlyOnExplicitPromptAndVerifiedRegistration() throws Exception {
+        signal(Signal.REGISTER_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        Vault.Entry stage = vault.get(KEY);
+        assertNotNull(stage.pending());
+        assertNull(stage.active());
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        signal(Signal.LOGIN_SUCCESS);
+        assertNull(vault.get(KEY).active());
+        signal(Signal.REGISTER_SUCCESS);
+        assertEquals(stage.pending(), vault.get(KEY).active());
+        assertNull(vault.get(KEY).pending());
+        tick(300);
+        assertEquals(2, active.sent.size());
+        assertTrue(("login " + stage.pending().password()).equals(active.sent.getLast().command()));
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(AuthEngine.Status.VERIFIED, engine.status());
+    }
+
+    @Test void missingMandatoryEmailDoesNotGenerateOrSendPassword() throws Exception {
+        active.phase = Phase.CONFIGURATION;
+        var form = Dialogs.parse(active.phase, DialogFixtures.wire(DialogFixtures.config(Dialogs.REGISTER_ID, "email", "password")));
+        engine.dialog(active, active.phase, form);
+        tick(300);
+        assertEquals(AuthEngine.Status.LOCAL_INPUT_NEEDED, engine.status());
+        assertEquals(Vault.Entry.EMPTY, vault.get(KEY));
+        assertTrue(active.sent.isEmpty());
+        setActive(new Vault.Secret(null, "fixture@example.invalid"));
+        active = new FakeConnection(KEY);
+        active.phase = Phase.CONFIGURATION;
+        engine.dialog(active, active.phase, form);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        assertTrue(active.sent.getFirst().inputs().get("email").equals("fixture@example.invalid"));
+    }
+
+    @Test void configCompletionAndAmbiguousOutcomeNeverPromotePending() throws Exception {
+        active.phase = Phase.CONFIGURATION;
+        var prompt = Dialogs.parse(active.phase, DialogFixtures.wire(DialogFixtures.config(Dialogs.REGISTER_ID, "password")));
+        engine.dialog(active, active.phase, prompt);
+        tick(300);
+        var pending = vault.get(KEY).pending();
+        assertNotNull(pending);
+        active.phase = Phase.GAME;
+        engine.advance(active, active.phase);
+        signal(Signal.LOGIN_PROMPT);
+        assertNull(vault.get(KEY).active());
+        tick(AuthEngine.WINDOW_MS);
+        signal(Signal.REGISTER_SUCCESS);
+        assertEquals(pending, vault.get(KEY).pending());
+        assertNull(vault.get(KEY).active());
+        active = new FakeConnection(KEY);
+        signal(Signal.REGISTER_PROMPT);
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+        signal(Signal.LOGIN_PROMPT);
+        assertTrue(engine.manual(AuthEngine.Manual.PENDING));
+        tick(0);
+        assertEquals(1, active.sent.size());
+        assertNull(vault.get(KEY).active());
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(pending, vault.get(KEY).active());
+        assertNull(vault.get(KEY).pending());
+    }
+
+    @Test void savesOnlyLocallyAuthorizedDraftAndNeverOverwritesAfterFailureOrDisconnect() throws Exception {
+        setActive(EXISTING);
+        putDraft();
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertTrue(active.sent.isEmpty());
+        engine.external(active, Phase.GAME, "login", false);
+        assertFalse(engine.manual(AuthEngine.Manual.DRAFT));
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(EXISTING, vault.get(KEY).active());
+        assertEquals(DRAFT, vault.get(KEY).draft());
+        active = new FakeConnection(KEY);
+        signal(Signal.LOGIN_PROMPT);
+        assertTrue(engine.manual(AuthEngine.Manual.DRAFT));
+        tick(0);
+        assertNull(vault.get(KEY).draft());
+        assertEquals(EXISTING, vault.get(KEY).active());
+        chat("Wrong password!");
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(EXISTING, vault.get(KEY).active());
+        putDraft();
+        active = new FakeConnection(KEY);
+        signal(Signal.LOGIN_PROMPT);
+        assertTrue(engine.manual(AuthEngine.Manual.DRAFT));
+        tick(0);
+        active = new FakeConnection(KEY);
+        engine.disconnect();
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(EXISTING, vault.get(KEY).active());
+    }
+
+    @Test void verifiesDraftAndRespectsConcurrentLocalEdits() throws Exception {
+        setActive(EXISTING);
+        putDraft();
+        signal(Signal.LOGIN_PROMPT);
+        assertTrue(engine.manual(AuthEngine.Manual.DRAFT));
+        tick(0);
+        assertTrue(engine.echo(active, "echo " + DRAFT.password()));
+        assertFalse(active.sent.getFirst().toString().contains(DRAFT.password()));
+        var edit = new Vault.Secret("FixtureNewEdit29", null);
+        setActive(edit);
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(edit, vault.get(KEY).active());
+        active = new FakeConnection(KEY);
+        putDraft();
+        signal(Signal.LOGIN_PROMPT);
+        assertTrue(engine.manual(AuthEngine.Manual.DRAFT));
+        tick(0);
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(DRAFT, vault.get(KEY).active());
+    }
+
+    @Test void packetLoggingBlocksDispatchAndRegistrationPersistence() throws Exception {
+        active.packetLogging = true;
+        signal(Signal.REGISTER_PROMPT);
+        tick(300);
+        assertEquals(AuthEngine.Status.PACKET_LOGGING, engine.status());
+        assertEquals(Vault.Entry.EMPTY, vault.get(KEY));
+        assertTrue(active.sent.isEmpty());
+    }
+
+    private record Task(long time, long order, Runnable run) {}
+
+    private final class FakeConnection implements AuthEngine.Connection {
+        final ProfileKey key;
+        final ArrayList<Prompt.Submission> sent = new ArrayList<>();
+        Phase phase = Phase.GAME;
+        boolean packetLogging;
+
+        FakeConnection(ProfileKey key) { this.key = key; }
+        @Override public ProfileKey target() { return key; }
+        @Override public boolean current() { return active == this; }
+        @Override public boolean ready(Phase requested) { return requested == phase; }
+        @Override public boolean packetLogging() { return packetLogging; }
+        @Override public void schedule(int delayMs, Runnable task) { tasks.add(new Task(millis + delayMs, order++, task)); }
+        @Override public boolean send(Prompt.Submission submission) { sent.add(submission); return true; }
+    }
+
+    private void tick(int elapsed) {
+        long until = millis + elapsed;
+        while (!tasks.isEmpty() && tasks.peek().time <= until) {
+            var task = tasks.remove();
+            millis = task.time;
+            task.run.run();
+        }
+        millis = until;
+    }
+
+    private void setActive(Vault.Secret input) throws Exception {
+        vault.update(KEY, entry -> new Vault.Entry(input, entry.pending(), entry.draft()));
+    }
+
+    private void putDraft() throws Exception {
+        vault.update(KEY, entry -> new Vault.Entry(entry.active(), entry.pending(), DRAFT));
+    }
+
+    private void chat(String text) { engine.systemMessage(active, text); }
+    private void signal(Signal signal) { chat(value(EN, signal)); }
+
+    private static ProfileKey key(UUID uuid, String endpoint) { return new ProfileKey(uuid, ProfileKey.Endpoint.parse(endpoint)); }
+
+    private static String value(Map<String, Signal> signals, Signal signal) {
+        return signals.entrySet().stream().filter(e -> e.getValue() == signal).findFirst().orElseThrow().getKey();
+    }
+
+    private static Map<String, Signal> signals(Preset preset) {
+        return Rules.preset(preset).stream().collect(Collectors.toMap(Trigger::text, Trigger::signal));
+    }
+
+    private static Settings settings(boolean login, boolean register, boolean autosave, Layout layout, Map<String, Signal> triggers,
+                                     Map<ProfileKey, ProfileKey> aliases) {
+        var profile = new Settings.Profile(login, register, autosave, true, 300, Preset.NONE, "login", "register", layout,
+            aliases.keySet().stream().map(ProfileKey::server).toList(), triggers);
+        return new Settings(true, Map.of(KEY, profile), aliases);
+    }
+}

@@ -1,7 +1,9 @@
 .gradle/
 build/
 run/
+/log/
 *.jks
 *.key
 *.env
 credentials*.json
+plugins/autologin/
