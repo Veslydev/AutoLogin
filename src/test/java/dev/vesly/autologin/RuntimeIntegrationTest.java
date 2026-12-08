@@ -58,6 +58,7 @@ class RuntimeIntegrationTest {
     private static final String PAPER_BACKEND = System.getProperty("autologin.paperBackend", "Paper/AuthMe");
     private static final boolean PAPER_EMAIL = Boolean.getBoolean("autologin.paperEmail");
     private static final boolean PAPER_EMAIL_ONLY = Boolean.getBoolean("autologin.paperEmailOnly");
+    private static final boolean PAPER_WRONG_PASSWORD = Boolean.getBoolean("autologin.paperWrongPassword");
     private static final int BACKEND_PROTOCOL = Integer.getInteger("autologin.backendProtocol", 0);
     private static final String NATIVE = System.getProperty("autologin.nativeBinary");
     private static final String FIXTURE_EMAIL = "al-fixture@example.invalid";
@@ -206,7 +207,7 @@ class RuntimeIntegrationTest {
         int paperPort = Integer.parseInt(PAPER_PORT);
         String username = "AL" + UUID.randomUUID().toString().substring(0, 8);
         try (var listener = listener()) {
-            var registered = paperJourney(listener, paperPort, username, true, temporary.resolve("offline"));
+            var registered = paperJourney(listener, paperPort, username, true, false, temporary.resolve("offline"));
             if (PAPER_EMAIL_ONLY) {
                 assertNull(registered.secret().password());
                 assertEquals(FIXTURE_EMAIL, registered.secret().email());
@@ -215,9 +216,13 @@ class RuntimeIntegrationTest {
             }
             assertEquals(PAPER_BACKEND.equals("Paper/OpeNLogin") ? 14 : 24, registered.secret().password().length());
             if (PAPER_EMAIL) assertTrue(FIXTURE_EMAIL.equals(registered.secret().email()));
-            var login = paperJourney(listener, paperPort, username, false, temporary.resolve("offline"));
+            var login = paperJourney(listener, paperPort, username, false, false, temporary.resolve("offline"));
             if (MC.equals("1.21.11")) assertNotEquals(registered.originalUuid(), login.originalUuid());
             assertTrue(registered.secret().equals(login.secret()));
+            if (PAPER_WRONG_PASSWORD) {
+                assertEquals("GAME", PAPER_PHASE, "The wrong-password fixture uses the postjoin dialog with a prompt retry");
+                paperJourney(listener, paperPort, username, false, true, temporary.resolve("wrong"));
+            }
         }
         System.out.println("PASS: disposable " + PAPER_BACKEND + " accepted registration" + (PAPER_EMAIL ? " with required email" : "")
             + " and a second login with the same opt-in offline profile in " + PAPER_PHASE + " via Zenith " + RELEASE_MC
@@ -226,7 +231,8 @@ class RuntimeIntegrationTest {
 
     private record PaperJourney(UUID originalUuid, Vault.Secret secret) {}
 
-    private static PaperJourney paperJourney(ServerSocket listener, int paperPort, String username, boolean register, Path dir) throws Exception {
+    private static PaperJourney paperJourney(ServerSocket listener, int paperPort, String username, boolean register, boolean wrong,
+                                             Path dir) throws Exception {
         Rules.Preset preset = switch (PAPER_BACKEND) {
             case "Paper/OpeNLogin" -> Rules.Preset.OPENLOGIN_EN;
             case "Paper/nLogin" -> Rules.Preset.NLOGIN_EN;
@@ -238,6 +244,8 @@ class RuntimeIntegrationTest {
              var socket = listener.accept(); var wire = new Wire(socket); var paper = new Socket()) {
             var hello = wire.hello();
             var key = new ProfileKey("offline:" + username, new ProfileKey.Endpoint("127.0.0.1", listener.getLocalPort()));
+            var wrongCredential = new Vault.Secret("SyntheticWrongOnly739", null);
+            if (wrong) proxy.vault.update(key, ignored -> new Vault.Entry(wrongCredential, null, null));
             if (register && (PAPER_EMAIL || PAPER_EMAIL_ONLY)) {
                 proxy.vault.update(key, ignored -> new Vault.Entry(new Vault.Secret(null, FIXTURE_EMAIL), null, null));
             }
@@ -249,6 +257,16 @@ class RuntimeIntegrationTest {
             Thread upstream = Thread.startVirtualThread(() -> transfer(socket, paper));
             Thread downstream = Thread.startVirtualThread(() -> transfer(paper, socket));
             try {
+                if (wrong) {
+                    proxy.await("Wrong password!");
+                    // This AuthMe fixture disconnects on a bad password. Preserve the original vault and observe the final result.
+                    proxy.await("Disconnected:");
+                    assertEquals(1, proxy.count("Wrong password!"));
+                    assertTrue(wrongCredential.equals(proxy.vault.get(key).active()));
+                    assertFalse(proxy.contains(wrongCredential.password()));
+                    System.out.println("PASS: real AuthMe disconnected on the synthetic wrong password; the vault was unchanged.");
+                    return null;
+                }
                 if (PAPER_EMAIL_ONLY) {
                     proxy.await("Your account isn't activated yet, please check your emails!");
                     var entry = proxy.vault.get(key);
@@ -385,6 +403,7 @@ class RuntimeIntegrationTest {
             String triggers = preset != Rules.Preset.NONE ? "\"preset\":\"" + preset.name() + "\"" : """
                 "triggers":[{"signal":"REGISTER_SUCCESS","text":"Successfully registered!"},
                   {"signal":"LOGIN_SUCCESS","text":"Successful login!"},
+                  {"signal":"FAILURE","text":"Wrong password!"},
                   {"signal":"LOGIN_PROMPT","text":"Local fixture login prompt"}]""";
             files.locked(() -> {
                 files.write("config.json", """
@@ -414,8 +433,10 @@ class RuntimeIntegrationTest {
         }
 
         boolean contains(String value) {
-            synchronized (log) { return log.stream().anyMatch(line -> line.contains(value)); }
+            return count(value) != 0;
         }
+
+        long count(String value) { synchronized (log) { return log.stream().filter(line -> line.contains(value)).count(); } }
 
         void await(String expected) throws InterruptedException {
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(35);

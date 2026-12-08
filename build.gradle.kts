@@ -110,6 +110,7 @@ tasks.test {
     providers.gradleProperty("paperBackend").orNull?.let { systemProperty("autologin.paperBackend", it) }
     providers.gradleProperty("paperEmail").orNull?.let { systemProperty("autologin.paperEmail", it) }
     providers.gradleProperty("paperEmailOnly").orNull?.let { systemProperty("autologin.paperEmailOnly", it) }
+    providers.gradleProperty("paperWrongPassword").orNull?.let { systemProperty("autologin.paperWrongPassword", it) }
     providers.gradleProperty("backendProtocol").orNull?.let { systemProperty("autologin.backendProtocol", it) }
     val suppliedNative = providers.gradleProperty("nativeTestBinary").orNull
     check(suppliedNative == null || !providers.gradleProperty("testNative").isPresent) {
