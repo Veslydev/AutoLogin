@@ -40,7 +40,8 @@ final class AutoLoginCommand extends Command {
         "trigger list <account> <host:port> [page]",
         "trigger add <account> <host:port> <signal> <exact text>",
         "trigger remove <account> <host:port> <exact text>",
-        "submit <draft|pending>");
+        "submit <draft|pending> <login|register> <account> <host:port>",
+        "offline migrate <offline:Name> <host:port>");
 
     private final AuthEngine engine;
     private final Settings.File config;
@@ -64,13 +65,16 @@ final class AutoLoginCommand extends Command {
         root.then(branch("enable").executes(ctx -> edit(ctx, json -> json.addProperty("enabled", true))));
         root.then(branch("disable").executes(this::disable));
         root.then(paged(branch("accounts"), ctx -> engine.settings().profiles().keySet().stream()
-            .map(key -> key.account().toString()).distinct().sorted().toList()));
+            .map(ProfileKey::account).distinct().sorted().toList()));
         root.then(paged(branch("list"), ctx -> engine.settings().profiles().keySet().stream()
             .map(ProfileKey::toString).sorted().toList()));
         root.then(branch("config").then(branch("reload").executes(ctx -> config(ctx, true)))
             .then(branch("validate").executes(ctx -> config(ctx, false))));
-        root.then(branch("submit").then(branch("draft").executes(ctx -> submit(ctx, AuthEngine.Manual.DRAFT)))
-            .then(branch("pending").executes(ctx -> submit(ctx, AuthEngine.Manual.PENDING))));
+        root.then(branch("submit")
+            .then(branch("draft").then(submitAction("login", AuthEngine.Manual.DRAFT, Action.LOGIN))
+                .then(submitAction("register", AuthEngine.Manual.DRAFT, Action.REGISTER)))
+            .then(branch("pending").then(submitAction("login", AuthEngine.Manual.PENDING, Action.LOGIN))));
+        root.then(branch("offline").then(branch("migrate").then(profileArgs(endpoint("server").executes(this::migrate)))));
         root.then(servers());
         root.then(aliases());
         root.then(triggers());
@@ -83,7 +87,7 @@ final class AutoLoginCommand extends Command {
             var key = key(ctx);
             if (find(json, key) != null) throw new IllegalArgumentException();
             var profile = new JsonObject();
-            profile.addProperty("account", key.account().toString());
+            profile.addProperty("account", key.account());
             profile.addProperty("server", key.server().toString());
             editableArray(json, "profiles").add(profile);
         })))));
@@ -152,7 +156,7 @@ final class AutoLoginCommand extends Command {
 
     private static ArgumentBuilder<com.zenith.command.api.CommandContext, ?> profileArgs(
             ArgumentBuilder<com.zenith.command.api.CommandContext, ?> server) {
-        return arg("account", word()).then(server);
+        return arg("account", wordWithChars()).then(server);
     }
 
     private static LiteralArgumentBuilder<com.zenith.command.api.CommandContext> branch(String name) {
@@ -173,16 +177,39 @@ final class AutoLoginCommand extends Command {
     }
 
     private int status(CommandContext<com.zenith.command.api.CommandContext> ctx) {
-        var target = AutoLoginModule.currentTarget();
+        var identity = AutoLoginModule.currentIdentity();
         var phase = engine.lastSentPhase();
-        return say(ctx, "Enabled: " + engine.settings().enabled() + "; profiles: " + engine.settings().profiles().size()
+        String text = "Enabled: " + engine.settings().enabled() + "; profiles: " + engine.settings().profiles().size()
             + "; session: " + engine.status() + "\nLast submission phase: " + (phase == null ? "none" : phase)
-            + "\nUpstream: " + (target == null ? "none" : target));
+            + "\nUpstream: " + (identity == null ? "none" : identity.original());
+        if (identity != null && identity.offline() != null) text += "\nLocal offline identity: " + identity.offline();
+        var expected = engine.expected();
+        if (expected != null) {
+            text += "\nExpected: " + expected.action() + " in " + expected.phase() + " for " + expected.key();
+            text += "\nLocal draft: autologin submit draft " + expected.action().name().toLowerCase(java.util.Locale.ROOT)
+                + " " + expected.key().account() + " " + expected.key().server();
+        }
+        return say(ctx, text);
     }
 
-    private int submit(CommandContext<com.zenith.command.api.CommandContext> ctx, AuthEngine.Manual mode) {
-        return engine.manual(mode) ? say(ctx, "Submission queued for the current prompt. Check status.")
-            : fail(ctx, "No eligible prompt. Check the action opt-in and autosave.");
+    private LiteralArgumentBuilder<com.zenith.command.api.CommandContext> submitAction(String name, AuthEngine.Manual mode, Action action) {
+        return branch(name).then(profileArgs(endpoint("server").executes(ctx -> {
+            try {
+                if (engine.manual(mode, key(ctx), action)) return say(ctx, "Authorized one local submission for this prompt. Check status.");
+            } catch (IllegalArgumentException invalid) {
+                return fail(ctx, "Invalid account or endpoint.");
+            }
+            return fail(ctx, "No eligible local input and prompt. Check profile, action opt-in, autosave, vault and status.");
+        })));
+    }
+
+    private int migrate(CommandContext<com.zenith.command.api.CommandContext> ctx) {
+        try {
+            if (AutoLoginModule.migrateOffline(engine, key(ctx))) return say(ctx, "Active vault entry moved. Wait for a new prompt.");
+        } catch (IOException | IllegalArgumentException failure) {
+            return fail(ctx, "Offline migration could not be completed. Check vault and profile.");
+        }
+        return fail(ctx, "Migration requires the matching live offline account and primary destination, an active source, and an empty destination.");
     }
 
     private synchronized int config(CommandContext<com.zenith.command.api.CommandContext> ctx, boolean reload) {
@@ -224,7 +251,7 @@ final class AutoLoginCommand extends Command {
     }
 
     private static ProfileKey key(CommandContext<com.zenith.command.api.CommandContext> ctx) {
-        return new ProfileKey(ProfileKey.account(getString(ctx, "account")), ProfileKey.Endpoint.parse(getString(ctx, "server")));
+        return new ProfileKey(getString(ctx, "account"), ProfileKey.Endpoint.parse(getString(ctx, "server")));
     }
 
     private static JsonObject find(JsonObject json, ProfileKey key) {

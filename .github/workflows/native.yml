@@ -1,0 +1,107 @@
+name: Native (experimental)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [release-hardening]
+    paths: [.github/workflows/native.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: autologin-native
+  cancel-in-progress: false
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mc: '26.3.0'
+            zenith: '3.8.2'
+            sha256: f18eca7ee9f7fc3dc606f6126cd30a01c077dcd1624b77a25a21d8194e21e20d
+          - mc: '1.21.11'
+            zenith: '3.4.7'
+            sha256: e3ea582a0af9fbe01eb8c7e468f8be7edc7b1a8d2e409c3d545381b04dc46682
+    env:
+      MC: ${{ matrix.mc }}
+      ZENITH: ${{ matrix.zenith }}
+      ZENITH_SHA: ${{ matrix.sha256 }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: '25.0.5+8.0.LTS'
+      - name: Inspect runner and verify build inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/native-inputs" "$RUNNER_TEMP/native-report"
+          {
+            uname -sm
+            nproc
+            free -m
+            df -h "$RUNNER_TEMP"
+            for p in memory.max memory.current memory.swap.max cpu.max; do
+              if [[ -r /sys/fs/cgroup/$p ]]; then printf '%s: ' "$p"; cat "/sys/fs/cgroup/$p"; fi
+            done
+          } | tee "$RUNNER_TEMP/native-report/runner.txt"
+          cd "$RUNNER_TEMP/native-inputs"
+          graal=graalvm-community-jdk-25i6-25.0.5.1_linux-x64_bin.tar.gz
+          curl -fsSL --retry 3 "https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.6.5.1/$graal" -o "$graal"
+          curl -fsSL --retry 3 "https://github.com/rfresh2/ZenithProxy/releases/download/${ZENITH}%2Bjava.${MC}/ZenithProxy.jar" -o ZenithProxy.jar
+          printf '%s  %s\n' \
+            d792848db26f1602f0a5cf2cd9279d9a652d32ab450d891ce616c9ca67e359d0 "$graal" \
+            "$ZENITH_SHA" ZenithProxy.jar | sha256sum -c --strict
+          mkdir graal
+          tar xzf "$graal" -C graal --strip-components=1
+          graal/bin/native-image --version | tee -a "$RUNNER_TEMP/native-report/runner.txt"
+      - name: Compile and run the bundled loopback tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          available=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+          if [[ -r /sys/fs/cgroup/memory.max && -r /sys/fs/cgroup/memory.current ]]; then
+            read -r limit < /sys/fs/cgroup/memory.max
+            read -r current < /sys/fs/cgroup/memory.current
+            if [[ $limit != max ]]; then
+              available=$(( (limit - current) / 1048576 < available ? (limit - current) / 1048576 : available ))
+            fi
+          fi
+          heap=$(( (available - 1280) / 1024 ))
+          if (( heap > 6 )); then heap=6; fi
+          if (( heap < 5 )); then
+            printf 'Insufficient measured capacity: %s MiB available; need at least 6400 MiB.\n' "$available" | tee "$RUNNER_TEMP/native-report/build.log"
+            exit 1
+          fi
+          printf 'Measured available memory: %s MiB; Native Image heap cap: %s GiB.\n' "$available" "$heap" | tee "$RUNNER_TEMP/native-report/build.log"
+          input="$RUNNER_TEMP/native-inputs"
+          /usr/bin/time -v timeout --kill-after=20s 27m ./gradlew --no-daemon --max-workers=1 --console=plain \
+            -Pmc="$MC" -PzenithRuntimeJar="$input/ZenithProxy.jar" -PgraalVmHome="$input/graal" \
+            -PnativeBuilderHeapGiB="$heap" -PtestNative=true build 2>&1 | tee -a "$RUNNER_TEMP/native-report/build.log"
+          grep -F "PASS: Bundled Zenith native $MC loaded AutoLogin" "$RUNNER_TEMP/native-report/build.log"
+          grep -F 'PASS: terminal-authorized draft verified' "$RUNNER_TEMP/native-report/build.log"
+          grep -F 'PASS: standalone editor and proxy shared the encrypted offline vault' "$RUNNER_TEMP/native-report/build.log"
+          sha256sum build/native/AutoLogin-* build/libs/AutoLogin-*.jar | tee "$RUNNER_TEMP/native-report/SHA256SUMS"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: native-${{ matrix.mc }}-report
+          path: |
+            ${{ runner.temp }}/native-report/
+            build/test-results/test/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: AutoLogin-native-${{ matrix.mc }}-linux-x64
+          path: build/native/AutoLogin-*
+          if-no-files-found: error
+          retention-days: 7

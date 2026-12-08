@@ -16,12 +16,13 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 final class Vault {
     private static final String KEY_FILE = "vault.key";
     private static final String VAULT_FILE = "vault.bin";
-    private static final byte[] MAGIC = {'A', 'L', 'O', 'G', 1};
+    private static final byte[] MAGIC = {'A', 'L', 'O', 'G', 2};
     private static final int MAX_BYTES = 1024 * 1024;
     private static final int MAX_ENTRIES = 1024;
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -66,6 +67,25 @@ final class Vault {
         });
     }
 
+    boolean moveOffline(ProfileKey original, ProfileKey destination, BooleanSupplier current) throws IOException {
+        if (original.offline() || !destination.offline() || !original.server().equals(destination.server())) return false;
+        return files.locked(() -> {
+            var entries = read();
+            var source = entries.get(original);
+            if (source == null || source.active() == null || source.pending() != null || source.draft() != null
+                || entries.containsKey(destination) || !current.getAsBoolean()) return false;
+            entries.remove(original);
+            checkReuse(entries, destination, source);
+            entries.put(destination, source);
+            save(entries);
+            return true;
+        });
+    }
+
+    boolean whenCurrent(ProfileKey profile, Entry expected, BooleanSupplier send) throws IOException {
+        return files.locked(() -> read().getOrDefault(profile, Entry.EMPTY).equals(expected) && send.getAsBoolean());
+    }
+
     private static void checkReuse(Map<ProfileKey, Entry> entries, ProfileKey profile, Entry after) throws IOException {
         Secret[] proposed = {after.active, after.pending, after.draft};
         for (var other : entries.entrySet()) {
@@ -82,9 +102,9 @@ final class Vault {
         }
     }
 
-    static String generatePassword() {
-        var password = new StringBuilder(24);
-        for (int i = 0; i < 24; i++) password.append(ALPHABET.charAt(RANDOM.nextInt(ALPHABET.length())));
+    static String generatePassword(int length) {
+        var password = new StringBuilder(length);
+        for (int i = 0; i < length; i++) password.append(ALPHABET.charAt(RANDOM.nextInt(ALPHABET.length())));
         return password.toString();
     }
 
@@ -97,7 +117,9 @@ final class Vault {
             if (count < 0 || count > MAX_ENTRIES) throw new IOException("Invalid vault");
             var values = new HashMap<ProfileKey, Entry>();
             for (int i = 0; i < count; i++) {
-                var key = new ProfileKey(new UUID(in.readLong(), in.readLong()), ProfileKey.Endpoint.parse(in.readUTF()));
+                String account = encrypted[MAGIC.length - 1] == 1
+                    ? new UUID(in.readLong(), in.readLong()).toString() : in.readUTF();
+                var key = new ProfileKey(account, ProfileKey.Endpoint.parse(in.readUTF()));
                 var entry = new Entry(readSecret(in), readSecret(in), readSecret(in));
                 if (entry.empty() || values.putIfAbsent(key, entry) != null) throw new IOException("Invalid vault");
             }
@@ -118,8 +140,7 @@ final class Vault {
             for (var mapping : entries.entrySet()) {
                 ProfileKey key = mapping.getKey();
                 Entry entry = mapping.getValue();
-                out.writeLong(key.account().getMostSignificantBits());
-                out.writeLong(key.account().getLeastSignificantBits());
+                out.writeUTF(key.account());
                 out.writeUTF(key.server().toString());
                 writeSecret(out, entry.active);
                 writeSecret(out, entry.pending);
@@ -131,7 +152,7 @@ final class Vault {
         try {
             byte[] nonce = new byte[12];
             RANDOM.nextBytes(nonce);
-            byte[] encrypted = cipher(Cipher.ENCRYPT_MODE, nonce, true).doFinal(clear);
+            byte[] encrypted = cipher(Cipher.ENCRYPT_MODE, nonce, MAGIC, true).doFinal(clear);
             byte[] stored = ByteBuffer.allocate(MAGIC.length + nonce.length + encrypted.length)
                 .put(MAGIC).put(nonce).put(encrypted).array();
             if (stored.length > MAX_BYTES) throw new IOException("Vault exceeds limit");
@@ -144,19 +165,21 @@ final class Vault {
     }
 
     private byte[] decrypt(byte[] stored) throws IOException {
-        if (stored.length < MAGIC.length + 12 + 16 || !Arrays.equals(MAGIC, 0, MAGIC.length, stored, 0, MAGIC.length)) {
+        if (stored.length < MAGIC.length + 12 + 16 || !Arrays.equals(MAGIC, 0, MAGIC.length - 1, stored, 0, MAGIC.length - 1)
+            || (stored[MAGIC.length - 1] != 1 && stored[MAGIC.length - 1] != MAGIC[MAGIC.length - 1])) {
             throw new IOException("Invalid vault header");
         }
         int payload = MAGIC.length + 12;
         byte[] nonce = Arrays.copyOfRange(stored, MAGIC.length, payload);
         try {
-            return cipher(Cipher.DECRYPT_MODE, nonce, false).doFinal(stored, payload, stored.length - payload);
+            return cipher(Cipher.DECRYPT_MODE, nonce, Arrays.copyOf(stored, MAGIC.length), false)
+                .doFinal(stored, payload, stored.length - payload);
         } catch (GeneralSecurityException failure) {
             throw new IOException("Vault authentication failed");
         }
     }
 
-    private Cipher cipher(int mode, byte[] nonce, boolean create) throws GeneralSecurityException, IOException {
+    private Cipher cipher(int mode, byte[] nonce, byte[] header, boolean create) throws GeneralSecurityException, IOException {
         byte[] key = files.read(KEY_FILE, 32);
         if (key == null && create) {
             key = new byte[32];
@@ -167,7 +190,7 @@ final class Vault {
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(mode, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
-            cipher.updateAAD(MAGIC);
+            cipher.updateAAD(header);
             return cipher;
         } finally {
             Arrays.fill(key, (byte) 0);

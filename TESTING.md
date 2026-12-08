@@ -1,63 +1,133 @@
 # Verification
 
-Local run: 2026-12-07, Linux, Eclipse Temurin 25.0.5+8, Gradle 9.7.0. All Minecraft connections used IPv4 loopback and synthetic identities and credentials. The test harness started a separate Zenith process per scenario in a temporary directory. Paper used separate offline-mode worlds and AuthMe SQLite databases. The tests did not edit or connect to a running deployment.
+Verification: 2026-12-07 and 2026-12-08, Linux, Eclipse Temurin 25.0.5+8, Gradle 9.7.0. Minecraft connections used IPv4 loopback and synthetic identities and credentials. Each Zenith process ran in a temporary working directory. The real backends used disposable offline-mode worlds and databases. No production instance was modified or contacted.
 
-## Results
+## JVM results
 
-| Build and backend | Result |
+| Run | Result |
 | --- | --- |
-| Zenith 3.8.2 / Minecraft 26.3.0, loopback mock plus Paper 26.3 build 273 / AuthMe 6.0.1-b2770 prejoin | 26 tests passed, 0 failures, 0 skipped. Real registration and a fresh login both submitted in CONFIGURATION. |
-| Zenith 3.8.2 / Minecraft 26.3.0, loopback mock plus Paper 26.3 build 273 / AuthMe 6.0.1-b2770 postjoin | 26 tests passed, 0 failures, 0 skipped. Real registration and fresh login both submitted in GAME; AuthMe prejoin was off. |
-| Zenith 3.4.7 / Minecraft 1.21.11, loopback mock plus Paper 1.21.11 build 132 / AuthMe 6.0.1-b2770 prejoin | 26 tests passed, 0 failures, 0 skipped. Real registration and fresh login both submitted in CONFIGURATION. |
-| Standalone local editor | Pseudo-TTY input did not echo; redirected input was refused. The test found neither synthetic value in the vault ciphertext. |
+| [Private CI 47944847014](https://github.com/Veslydev/AutoLogin/actions/runs/47944847014), CI pin fix | Both matrix jobs succeeded and uploaded their artifacts. The prior run, [47919873287](https://github.com/Veslydev/AutoLogin/actions/runs/47919873287), failed before Gradle because Temurin published the build as `25.0.5+8.0.LTS`, not `25.0.5+8`. |
+| [Private CI 47948096361](https://github.com/Veslydev/AutoLogin/actions/runs/47948096361), follow-up code | Both matrix jobs succeeded; `upload-artifact` succeeded for both and both artifacts were downloaded and inspected. Each matrix job passed 32 tests and skipped the optional external backend test. |
+| [Private CI 47956430277](https://github.com/Veslydev/AutoLogin/actions/runs/47956430277), nLogin and native verification changes | Both JVM jobs succeeded and both artifacts downloaded. Each ran **34 passing tests and one optional backend skip**. |
+| Local Zenith 3.8.2 / Minecraft 26.3.0 JVM and standalone editor | **32 passed, 0 failed, 1 skipped** (optional external backend). A pseudo-TTY check also verified hidden entry, refusal of redirected secret input and absence of plaintext in the vault file. |
+| Local Zenith 3.4.7 / Minecraft 1.21.11, Folia 1.21.11 build 14, AuthMe 6.0.1-b2770 Folia | **33 passed, 0 failed, 0 skipped.** GAME registration with `EMAIL_MANDATORY` and a fresh GAME login succeeded. The original upstream UUID changed, and both connections used the same explicit offline vault profile. |
+| Local Zenith 3.4.7 / same Folia AuthMe fixture, prejoin enabled | **1 targeted pass.** Password-confirmation CONFIGURATION registration and a new CONFIGURATION login succeeded. |
+| Local Zenith 3.4.7 / Minecraft 1.21.11, Paper 1.21.11 build 132, OpeNLogin 2.0.0-alpha.0 | **33 passed, 0 failed, 0 skipped.** The default English chat preset registered and logged in through a separate connection on a configured fixture. The first run exposed onboarding, and the next run exposed the default exclusive password limit of 15; the final preset generates a 14-character password. |
+| Local Zenith 3.8.2 / Paper 26.3 build 273 / AuthMe 6.0.1-b2770 | **34 passed on each run.** Real registration and reconnect login in CONFIGURATION, then a separate run with GAME dialogs. |
+| Local Zenith 3.8.2 / same Paper AuthMe fixture, wrong password | **1 targeted pass.** A third connection used a synthetic wrong password and received one `Wrong password!` disconnect; its vault entry was unchanged. The non-disconnect and reconnect retry-suppression cases are covered by the state-machine tests. |
+| Local Zenith 3.4.7 / Paper 1.21.11 build 132 / AuthMe 6.0.1-b2770 Paper, email-only | **1 targeted pass.** CONFIGURATION email and confirmation accepted. A loopback SMTP sink accepted and discarded the synthetic message; AutoLogin created no password and activated none. |
+| Local Zenith 3.4.7 / Paper 1.21.4 build 232 / LibreLogin 0.24.0 | **1 targeted pass.** Actual registration and login through Zenith's ViaVersion translation to protocol 769. The same LibreLogin version on Paper 1.21.11 disconnected with `IllegalStateException: void future`. |
+| Local Zenith 3.4.7 / Velocity 3.4.0-SNAPSHOT b438 / LimboAPI 1.1.26 / LimboAuth 1.1.14 / Paper 1.21.1 b133 lobby | **1 targeted pass.** Registration and reconnect login through translated protocol 767, with a short LimboAuth session cache to force a new login. Velocity 4.3.1 could load LimboAPI 1.2.0 and present the prompt, but old LimboAuth errored `NoSuchMethodError: Ratelimiter.attempt(InetAddress)` on submission; no compatibility claim for that combination. |
+| Local Zenith 3.4.7 / Paper 1.21.11 build 132 / nLogin 2.0.25 | **1 targeted pass.** Completed the vendor's first-run onboarding, declined automatic updates and extra integrations, disabled dialogs, and verified English GAME registration and login. The exact clickable suggestion was visible in a no-credential protocol capture; only the locally configured auth command was sent. |
 
-Both mock runs booted the official Zenith Java JAR, discovered and loaded `autologin`, accepted the terminal reload command, and used two different protocol phases on one connection. The server supplied a different UUID during login. The test checked both vault keys, rejected duplicate auth responses, verified the exact result messages, and confirmed that Zenith output did not contain the synthetic password. The real tests set only outcome literals in AutoLogin, so an AuthMe chat prompt could not replace the dialog under test. They checked AuthMe's actual success messages and AutoLogin's verified status and submission phase.
-
-Unit coverage includes player/system/disguised chat and action bar/title policy, exact Turkish text, phase-aware packet codecs, AuthMe NBT schemas and all supported layouts, malformed NBT, unknown or changed templates, address/port/UUID isolation, explicit aliases, terminal-only commands, rejection without retry across reconnects, required email, transition from registration to login, draft consent, pending-credential promotion, config and reconnect cancellation, packet logging gates, POSIX modes, atomic replacement, encrypted writes, tamper detection, and concurrent vault edits.
-
-The first 1.21.11 Paper run rejected the upstream library's uncorrected CONFIGURATION custom-click wire packet with 76 unread bytes. The final plugin's version-specific encoder passes the fully consumed wire fixture and the real backend. The 26.3.0 GAME test also caught a status regression: AuthMe could clear its dialog after success. AutoLogin now preserves the verified outcome when that clear arrives.
+The full JVM tests booted the official Zenith release and loaded AutoLogin. The loopback mock checked CONFIGURATION registration and GAME login with an upstream-supplied UUID that differed from the local account UUID. A separate mock test submitted a terminal-authorized draft through the GAME chat command and CONFIGURATION dialog paths; both left the active slot empty until success. The test checked the actual wire format and verified the synthetic password did not appear in Zenith output. Real tests checked exact outcome literals, active vault promotion, reported submission phase, and reconnect behavior. The previous [baseline verification](https://github.com/Veslydev/AutoLogin/blob/84ccb960fb1136ee86a4c5005d3ff7cd09a0bacd/TESTING.md) records real Paper/AuthMe runs on both wire phases of 26.3.0 and CONFIGURATION of 1.21.11.
 
 ## Commands
 
-Use a local JDK 25. Set `D` to a download directory containing the [26.3.0 official release](https://github.com/rfresh2/ZenithProxy/releases/tag/3.8.2%2Bjava.26.3.0) as `ZenithProxy.jar` and the [1.21.11 official release](https://github.com/rfresh2/ZenithProxy/releases/tag/3.4.7%2Bjava.1.21.11) as `ZenithProxy-1.21.11.jar`. The pinned checksums appear in the [CI workflow](.github/workflows/ci.yml).
+Download the [26.3.0 official Zenith release](https://github.com/rfresh2/ZenithProxy/releases/tag/3.8.2%2Bjava.26.3.0) as `ZenithProxy.jar` and the [1.21.11 release](https://github.com/rfresh2/ZenithProxy/releases/tag/3.4.7%2Bjava.1.21.11) as `ZenithProxy-1.21.11.jar`. See [ci.yml](.github/workflows/ci.yml) for their pinned SHA-256 values.
 
 ```sh
 export JAVA_HOME=/tmp/opencode/pearlplus-temurin25
 D=/tmp/opencode/autologin-verification/downloads
 
-./gradlew --offline -PzenithRuntimeJar="$D/ZenithProxy.jar" -PpaperPort=46633 -PpaperPhase=CONFIGURATION build --console=plain
-./gradlew --offline -PzenithRuntimeJar="$D/ZenithProxy.jar" -PpaperPort=46634 -PpaperPhase=GAME build --console=plain
-./gradlew --offline -Pmc=1.21.11 -PzenithRuntimeJar="$D/ZenithProxy-1.21.11.jar" -PpaperPort=46631 -PpaperPhase=CONFIGURATION build --console=plain
+./gradlew --offline --max-workers=1 -PzenithRuntimeJar="$D/ZenithProxy.jar" build --console=plain
+./gradlew --offline -Pmc=1.21.11 -PzenithRuntimeJar="$D/ZenithProxy-1.21.11.jar" \
+  -PpaperPort=46635 -PpaperPhase=GAME -PpaperBackend=Folia/AuthMe -PpaperEmail=true build --console=plain
+./gradlew --offline -Pmc=1.21.11 -PzenithRuntimeJar="$D/ZenithProxy-1.21.11.jar" \
+  -PpaperPort=46636 -PpaperPhase=GAME -PpaperBackend=Paper/OpeNLogin build --console=plain
 ```
 
-Excerpt from those commands:
-
 ```text
-PASS: disposable Paper 26.3/AuthMe accepted synthetic registration and a separate headless login in CONFIGURATION.
-PASS: disposable Paper 26.3/AuthMe accepted synthetic registration and a separate headless login in GAME.
-PASS: disposable Paper 1.21.11/AuthMe accepted synthetic registration and a separate headless login in CONFIGURATION.
-PASS: Zenith 26.3.0 loaded AutoLogin; CONFIGURATION registration and GAME login verified over loopback.
-PASS: Zenith 1.21.11 loaded AutoLogin; CONFIGURATION registration and GAME login verified over loopback.
+PASS: terminal-authorized draft verified for chat and CONFIGURATION dialog; no credential in output.
+PASS: disposable Folia/AuthMe 1.21.11 accepted registration with required email and a second login with the same opt-in offline profile in GAME.
+PASS: disposable Paper/OpeNLogin 1.21.11 accepted registration and a second login with the same opt-in offline profile in GAME.
+PASS: Zenith JVM 1.21.11 loaded AutoLogin; CONFIGURATION registration and GAME login verified over loopback.
+PASS: Zenith JVM 26.3.0 loaded AutoLogin; CONFIGURATION registration and GAME login verified over loopback.
 BUILD SUCCESSFUL
 ```
 
-Omit `--offline` on a fresh Gradle cache. Omit `paperPort` and `paperPhase` to run the unit and full Zenith/mock suite without a Paper process, as CI does. The build defaults to the published Maven coordinates if you omit `zenithRuntimeJar`; the full JVM test requires the runnable release JAR as a test input. The published 1.21.11 coordinate uses Zenith 3.4.7; the queried `3.8.2+1.21.11` coordinate did not exist.
+Additional exact invocations use the same `D` and Java above. The `--tests` filter runs just the real backend test.
 
-To repeat the real test, start Paper in an empty disposable directory with `server-ip=127.0.0.1`, a selected `server-port`, `online-mode=false`, `enforce-secure-profile=false`, and no RCON or query listener. Install only the [AuthMe 6.0.1 Paper JAR](https://github.com/AuthMe/AuthMeReloaded/releases/tag/6.0.1). Leave password registration with `secondArg: CONFIRMATION`; turn off AuthMe GeoIP and bStats for the disposable run. Under AuthMe's `settings.registration.dialog`, set `preJoin.enable` to `true` for CONFIGURATION or `false` for GAME, and leave `postJoin.enable: true`. Wait for Paper to report `Done` before invoking Gradle, and stop Paper with `stop` or `SIGTERM` after the run. The test connects only to `127.0.0.1:<paperPort>` and uses a fresh synthetic username per run. Paper asset hashes:
+```sh
+./gradlew --offline --max-workers=1 -PzenithRuntimeJar="$D/ZenithProxy.jar" -PpaperPort=46633 -PpaperPhase=CONFIGURATION build
+./gradlew --offline --max-workers=1 -PzenithRuntimeJar="$D/ZenithProxy.jar" -PpaperPort=46634 -PpaperPhase=GAME build
+./gradlew --offline --max-workers=1 -PzenithRuntimeJar="$D/ZenithProxy.jar" \
+  -PpaperPort=46634 -PpaperPhase=GAME -PpaperWrongPassword=true test --tests '*pinnedBackendRegisters*'
+./gradlew --offline --max-workers=1 -Pmc=1.21.11 -PzenithRuntimeJar="$D/ZenithProxy-1.21.11.jar" \
+  -PpaperPort=46635 -PpaperPhase=CONFIGURATION -PpaperBackend=Folia/AuthMe test --tests '*pinnedBackendRegisters*'
+./gradlew --offline --max-workers=1 -Pmc=1.21.11 -PzenithRuntimeJar="$D/ZenithProxy-1.21.11.jar" \
+  -PpaperPort=46640 -PpaperPhase=CONFIGURATION -PpaperBackend=Paper/AuthMe -PpaperEmailOnly=true test --tests '*pinnedBackendRegisters*'
+./gradlew --offline --max-workers=1 -Pmc=1.21.11 -PzenithRuntimeJar="$D/ZenithProxy-1.21.11.jar" \
+  -PpaperPort=46638 -PpaperPhase=GAME -PpaperBackend=Paper/LibreLogin -PbackendProtocol=769 test --tests '*pinnedBackendRegisters*'
+./gradlew --offline --max-workers=1 -Pmc=1.21.11 -PzenithRuntimeJar="$D/ZenithProxy-1.21.11.jar" \
+  -PpaperPort=46641 -PpaperPhase=GAME -PpaperBackend=Velocity/LimboAuth -PbackendProtocol=767 test --tests '*pinnedBackendRegisters*'
+./gradlew --offline --max-workers=1 -Pmc=1.21.11 -PzenithRuntimeJar="$D/ZenithProxy-1.21.11.jar" \
+  -PpaperPort=46637 -PpaperPhase=GAME -PpaperBackend=Paper/nLogin test --tests '*pinnedBackendRegisters*'
+```
+
+Omit `--offline` on a fresh Gradle cache. Omit `paperPort` to run without a disposable backend, as CI does. Omit `zenithRuntimeJar` to compile against the published Maven coordinates without the full-JVM integration test.
+
+For a disposable backend set `server-ip=127.0.0.1`, the selected port, `online-mode=false`, `enforce-secure-profile=false`, and leave RCON and query off. For Folia/AuthMe use `settings.registration.type: PASSWORD`, `settings.registration.secondArg: EMAIL_MANDATORY`, and set `settings.registration.dialog.preJoin.enable: false` and `postJoin.enable: true`. For OpeNLogin finish its first-run setup or provision an initialized default English configuration, then use its default password length settings. Stop the backend after the tests. Asset hashes:
+
+| Fixture | SHA-256 |
+| --- | --- |
+| `folia-1.21.11-14.jar` | `f52c408490a0225611e67907a3ca19f7e6da2c6bc899e715d5f46844e7103c39` |
+| `AuthMe-6.0.1-Folia.jar` | `7c5f57fc0ae0f8a522a4d6695c6a54618761c94c859758b7375e5b2ea49eec65` |
+| `paper-1.21.11-132.jar` | `5ffef465eeeb5f2a3c23a24419d97c51afd7dbb4923ff42df9a3f58bba1ccfba` |
+| `OpenLogin.jar` v2.0.0-alpha.0 | `535c8f37d0f3216acac2fb5551f3b53b1bbf531a080b19aaa4e28867f0c8299c` |
+| `paper-26.3-273.jar` | `2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364` |
+| `paper-1.21.4-232.jar` | `5ee4f542f628a14c644410b08c94ea42e772ef4d29fe92973636b6813d4eaffc` |
+| `AuthMe-6.0.1-Paper.jar` | `7704335e9e73a634d9d926344f77897f4c74f78f82453a59f5aa0f8d2722450a` |
+| `LibreLogin.jar` 0.24.0 | `3df848d4058e63f37cf9fe997542fd49c84374440d116a34ac4052278aa77e4f` |
+| nLogin 2.0.25 vendor JAR | `aef8dee2671ed3c3cc115fbe13db5b28fc5021e21fbbe3b049433ca13434b412` |
+| Velocity 3.4.0-SNAPSHOT b438 | `ea84f4997f2cb57a06dec1ad360c96d487ee5b6fe1bbf341581ea14696ea2e30` |
+| `limboauth-1.1.14.jar` | `2502680c0c4cdfc51881e12c19cab2d2b666ab554f6056fa35458bb0f273480e` |
+| `limboapi-1.1.26.jar` | `8bcf9b76608875f0cf7008a76098d6941e86b4b72e61fdb72dc37da94eabe43b` |
+| Paper 1.21.1 build 133 lobby | `39bd8c00b9e18de91dcabd3cc3dcfa5328685a53b7187a2f63280c22e2d287b9` |
+
+For the AuthMe email-only fixture, configure registration `type: EMAIL` and confirmation, enable prejoin, and set the SMTP host to `127.0.0.1` with a fixture sender and recipient under `example.invalid`. The isolated sink accepted only the specified envelope and discarded the generated body. For LibreLogin use separate, existing worlds in `limbo` and `lobby.root`, with SQLite; the test used `world` and `world_nether`. For nLogin complete the normal admin-only setup in the local fixture and turn off its dialogs. None of these adjustments change AutoLogin's strict matching rules.
+
+For the LimboAuth fixture use offline-mode loopback Velocity and a loopback Paper lobby with no forwarding. The fixture kept English prompts, password confirmation and three attempts; `force-offline-mode: true` avoided online session lookup, `purge-cache-millis: 500` forced the reconnect prompt, and the test-instance registration limit was 40 for repeated fixture runs. All servers were stopped after verification.
+
+## Bundled native build
+
+The [isolated native matrix](https://github.com/Veslydev/AutoLogin/actions/runs/47956421536) built both full cores with GraalVM Community 25.6.5.1+2.1 (archive SHA-256 `d792848db26f1602f0a5cf2cd9279d9a652d32ab450d891ce616c9ca67e359d0`). Both jobs passed their native loopback harness, including the old custom-click serializer path, GAME commands, the terminal draft and cross-process vault compatibility. Each job ran **34 passing tests and one optional backend skip**. The jobs measured 7,931–7,932 MiB total RAM, 6,846–6,890 MiB available before Gradle, two CPUs, 12 GiB free disk, and 3,071 MiB runner-provided swap. There were no memory or CPU cap files at the probed cgroup paths. Both built with a 5 GiB heap; peak RSS was 6,112,756 KiB for 26.3.0 and 6,122,132 KiB for 1.21.11. No shared-host limits were raised.
+
+The task accepts only the checksum-pinned official Zenith release JARs. It compiles the core and plugin into one binary. `testNative` switches the harness to the binary and leaves the runtime `plugins/` directory without a plugin JAR. The Java editor still runs from the separate JVM JAR and shares the same encrypted vault. The workflow requires the bundled runtime PASS markers before it uploads the executable. All artifacts stay in the private repository.
+
+Both final binaries also passed the three applicable native runtime tests when downloaded and retested locally with `-PnativeTestBinary` and `--tests '*RuntimeIntegrationTest'`. The external backend test was skipped in those specific runs because no Paper/Folia port was supplied.
+
+```sh
+G=/tmp/opencode/autologin-release-hardening/graalvm/graalvm-community-25.6.5.1+2.1
+timeout --kill-after=20s 27m ./gradlew --no-daemon --max-workers=1 -PgraalVmHome="$G" -PnativeBuilderHeapGiB=5 \
+  -PzenithRuntimeJar="$D/ZenithProxy.jar" -PtestNative=true build --console=plain
+timeout --kill-after=20s 27m ./gradlew --no-daemon --max-workers=1 -PgraalVmHome="$G" -PnativeBuilderHeapGiB=5 \
+  -Pmc=1.21.11 -PzenithRuntimeJar="$D/ZenithProxy-1.21.11.jar" -PtestNative=true build --console=plain
+```
+
+Output is `build/native/AutoLogin-0.1.0+<mc>`. Ordinary JVM builds do not invoke GraalVM. Use `-PnativeTestBinary=/absolute/path/to/binary` instead of `-PtestNative=true` to run loopback tests against a downloaded executable without compiling it. Restore the executable permission after extracting the CI artifact. Verified native coverage is restricted to the tested Linux x86-64 binaries and native protocol for each Zenith runtime; no Windows, macOS, ARM, native ViaVersion translation or live Microsoft signing claim. The old shared-host 5 GiB attempt timed out in analysis, and a fixed-protocol optimization experiment was canceled after the full metadata path passed in CI.
+
+## Security review
+
+- The local submission command now checks the requested profile, primary endpoint, action, current session and protocol phase. It reserves the exact vault snapshot once. A draft edit or competing auth submission cancels authorization. The last vault equality check and dispatch share the file lock; a stale edit cannot substitute another credential. Failed, ambiguous or expired outcomes never promote a draft. Tests cover controller, spectator and Discord command rejection without inspecting their credentials.
+- A competing registration command now invalidates the registration flight even if a login prompt has already arrived. Otherwise, an unrelated success could have promoted the pending registration. The result write rechecks session identity, timeout, selected profile and the prior vault values. Known login rejection continues to suppress automatic retries on reconnection during the current process.
+- UUID and explicit offline accounts have separate vault keys. Header version 2 authenticates and stores the account namespace. Existing version 1 files still decrypt with the original associated data. Tests cover v1 reads, atomic migration, case and namespace collision checks, disabled or wrong identities, authenticated encryption, permissions, tamper detection and concurrent writes.
+- Credential packets bypass outbound logging and chat events. Direct echoes in covered chat/title/disconnect packets are suppressed while the connection is tracked. Zenith's packet logger can run before the plugin on inbound packets, and a server controls its responses. Keep packet-body logging and other capture software disabled while authenticating. A matching success literal requires a trusted server setup; it is not an authenticated success signal from a hostile server.
+
+## JVM artifacts and remaining limits
+
+The [JVM CI artifacts](https://github.com/Veslydev/AutoLogin/actions/runs/47956430277) contain the two separate version-specific JARs. Both carry ID `autologin`, entrypoint `dev.vesly.autologin.AutoLogin` and Java class file major version 69. SHA-256 of the downloaded JAR files (rather than the Actions ZIP containers):
 
 | JAR | SHA-256 |
 | --- | --- |
-| `paper-26.3-273.jar` | `2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364` |
-| `paper-1.21.11-132.jar` | `5ffef465eeeb5f2a3c23a24419d97c51afd7dbb4923ff42df9a3f58bba1ccfba` |
-| `AuthMe-6.0.1-Paper.jar` | `7704335e9e73a634d9d926344f77897f4c74f78f82453a59f5aa0f8d2722450a` |
+| `AutoLogin-0.1.0+26.3.0.jar` | `11965b1f4ec767560f1bac3bd3d3f642a98a51f4b410d9b2f32a27788f657045` |
+| `AutoLogin-0.1.0+1.21.11.jar` | `3625d2c3cee18fa25b30cf47504e0a7871e3874996941344bb113bf15294a0a0` |
 
-## Artifacts and limits
+The native ZIPs contain Linux x86-64 executables with a highest referenced glibc symbol version of 2.34 in the verified matrix. The binary-file hashes below exclude the ZIP packaging:
 
-`build/libs/AutoLogin-0.1.0+26.3.0.jar` and `build/libs/AutoLogin-0.1.0+1.21.11.jar` contain `zenithproxy.plugin.json` with ID `autologin`, version `0.1.0`, entry point `dev.vesly.autologin.AutoLogin`, and a single `mcVersions` value matching the filename. `javap -verbose` reports major version 69 for both. Gradle writes XML results under `build/test-results/test` and the HTML report under `build/reports/tests/test`.
+| Executable | Native run | SHA-256 |
+| --- | --- | --- |
+| `AutoLogin-0.1.0+26.3.0` | [47956421536](https://github.com/Veslydev/AutoLogin/actions/runs/47956421536) | `5568124e726a5a0b5205e9da50018936350614a37a3fed5fb70dcfac2612cfd8` |
+| `AutoLogin-0.1.0+1.21.11` | [47956421536](https://github.com/Veslydev/AutoLogin/actions/runs/47956421536) | `b67c1ba8c331254c9eca5fe82335cce17524f5562afc412d8a5770462ee2f827` |
 
-| Verified local artifact | SHA-256 |
-| --- | --- |
-| `AutoLogin-0.1.0+26.3.0.jar` | `dd5535d7c4c91dd83f80d85f44ae73eda3d84bd9dc3800c87bdb5f9b71ea1d3a` |
-| `AutoLogin-0.1.0+1.21.11.jar` | `88dc7f2135a992c8dd2e4179ccc774950294b0a7f61742772f5e392280a8ca95` |
-
-The tests cover the native protocol on each Zenith Java release. They do not cover Folia, ViaVersion-translated protocol paths, real Microsoft accounts and signed-command keys, email delivery, non-AuthMe authentication plugins, or a bundled native image. The published core's prejoin forwarding limitation still applies when you need manual input. No public release or deployment is part of the build.
+The published core can drop an unhandled CONFIGURATION form before it reaches a downstream client, so manual fallback may require a direct connection. The verified chat presets do not cover different backends or message channels by implication. No tests used a live Microsoft account, delivered mail to an external mailbox, or captured controller credentials. No public release or deployment is part of this work.

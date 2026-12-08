@@ -5,9 +5,11 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 final class Rules {
+    static final String NLOGIN_LOGIN = "Use the command /login <password>.";
+    static final String NLOGIN_REGISTER = "Use the command /register <password> <password>.";
     enum Action { LOGIN, REGISTER }
     enum Phase { CONFIGURATION, GAME }
-    enum Preset { NONE, AUTHME_EN, AUTHME_TR }
+    enum Preset { NONE, AUTHME_EN, AUTHME_TR, OPENLOGIN_EN, LIBRELOGIN_EN, LIMBOAUTH_EN, NLOGIN_EN }
     enum Signal { LOGIN_PROMPT, REGISTER_PROMPT, LOGIN_SUCCESS, REGISTER_SUCCESS, FAILURE }
     enum Layout {
         PASSWORD("password"), PASSWORD_CONFIRM("password", "confirm"), PASSWORD_EMAIL("password", "email"),
@@ -53,6 +55,44 @@ final class Rules {
                 new Trigger(Signal.FAILURE, "Sifreniz guvenli degil, lutfen farkli birsey secin!"),
                 new Trigger(Signal.FAILURE, "Oyun icin kayit olma kapatildi!"),
                 new Trigger(Signal.FAILURE, "Senin adinda daha once birisi kaydolmus!"));
+            case OPENLOGIN_EN -> List.of(
+                new Trigger(Signal.LOGIN_PROMPT, "Use the command /login <password>"),
+                new Trigger(Signal.REGISTER_PROMPT, "Use the command /register <password> <password>"),
+                new Trigger(Signal.LOGIN_SUCCESS, "You have successfully logged."),
+                new Trigger(Signal.REGISTER_SUCCESS, "You have successfully registered."),
+                new Trigger(Signal.FAILURE, "Incorrect password. Please, try again."),
+                new Trigger(Signal.FAILURE, "You entered the incorrect password."),
+                new Trigger(Signal.FAILURE, "Passwords are not the same."),
+                new Trigger(Signal.FAILURE, "This nickname has already been registered."),
+                new Trigger(Signal.FAILURE, "The password entered was too large."),
+                new Trigger(Signal.FAILURE, "The password entered was too small."));
+            case LIBRELOGIN_EN -> List.of(
+                new Trigger(Signal.LOGIN_PROMPT, "Please login using: /login <password> [2fa_code]"),
+                new Trigger(Signal.REGISTER_PROMPT, "Please register using: /register <password> <password>"),
+                new Trigger(Signal.LOGIN_SUCCESS, "Logged in!"),
+                new Trigger(Signal.REGISTER_SUCCESS, "Registered!"),
+                new Trigger(Signal.FAILURE, "Wrong password!"),
+                new Trigger(Signal.FAILURE, "Passwords do not match!"));
+            case NLOGIN_EN -> List.of(
+                new Trigger(Signal.LOGIN_PROMPT, NLOGIN_LOGIN),
+                new Trigger(Signal.REGISTER_PROMPT, NLOGIN_REGISTER),
+                new Trigger(Signal.LOGIN_SUCCESS, "You have successfully logged."),
+                new Trigger(Signal.REGISTER_SUCCESS, "You have successfully registered."),
+                new Trigger(Signal.FAILURE, "Incorrect password. Please, try again."),
+                new Trigger(Signal.FAILURE, "You entered the incorrect password."),
+                new Trigger(Signal.FAILURE, "Passwords are not the same."),
+                new Trigger(Signal.FAILURE, "You must confirm your password."));
+            case LIMBOAUTH_EN -> List.of(
+                new Trigger(Signal.LOGIN_PROMPT, "LimboAuth >> Please, login using /login <password>, you have 3 attempts."),
+                new Trigger(Signal.LOGIN_PROMPT, "LimboAuth >> Please, login using /login <password>, you have 2 attempts."),
+                new Trigger(Signal.LOGIN_PROMPT, "LimboAuth >> Please, login using /login <password>, you have 1 attempts."),
+                new Trigger(Signal.REGISTER_PROMPT, "LimboAuth >> Please, register using /register <password> <repeat password>"),
+                new Trigger(Signal.LOGIN_SUCCESS, "LimboAuth >> Successfully logged in!"),
+                new Trigger(Signal.REGISTER_SUCCESS, "LimboAuth >> Successfully registered!"),
+                new Trigger(Signal.FAILURE, "LimboAuth >> You've entered the wrong password, you have 2 attempts left."),
+                new Trigger(Signal.FAILURE, "LimboAuth >> You've entered the wrong password, you have 1 attempts left."),
+                new Trigger(Signal.FAILURE, "LimboAuth >> The entered passwords differ from each other!"),
+                new Trigger(Signal.FAILURE, "LimboAuth >> Your password is unsafe, use a different one!"));
         };
     }
 

@@ -35,8 +35,15 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
     }
 
     ProfileKey resolve(ProfileKey target) {
-        if (!enabled) return null;
+        if (!enabled || target == null) return null;
         return profiles.containsKey(target) ? target : aliases.get(target);
+    }
+
+    ProfileKey resolve(ProfileKey uuid, ProfileKey offline) {
+        ProfileKey a = resolve(uuid);
+        ProfileKey b = resolve(offline);
+        if (b == null) return a;
+        return a == null ? b : null;
     }
 
     static final class File {
@@ -116,10 +123,15 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
             fields(root, ROOT_FIELDS);
             var profiles = new LinkedHashMap<ProfileKey, Profile>();
             var aliases = new LinkedHashMap<ProfileKey, ProfileKey>();
+            var offlineNames = new LinkedHashMap<String, String>();
             for (var value : array(root, "profiles", 256)) {
                 JsonObject entry = object(value);
                 fields(entry, PROFILE_FIELDS);
                 ProfileKey key = profileKey(entry);
+                if (key.offline()) {
+                    String prior = offlineNames.putIfAbsent(key.account().toLowerCase(java.util.Locale.ROOT), key.account());
+                    if (prior != null && !prior.equals(key.account())) throw invalid();
+                }
                 Preset preset = option(Preset.class, string(entry, "preset", "NONE"));
                 var triggers = new LinkedHashMap<String, Signal>();
                 for (Trigger trigger : Rules.preset(preset)) triggers.put(trigger.text(), trigger.signal());
@@ -133,7 +145,7 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
                 List<ProfileKey.Endpoint> endpoints = new ArrayList<>();
                 for (var alias : array(entry, "aliases", 32)) {
                     var endpoint = ProfileKey.Endpoint.parse(string(alias));
-                    var aliasKey = new ProfileKey(key.account(), endpoint);
+                    var aliasKey = key.at(endpoint);
                     if (aliases.putIfAbsent(aliasKey, key) != null) throw invalid();
                     endpoints.add(endpoint);
                 }
@@ -148,7 +160,7 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
         }
 
         static ProfileKey profileKey(JsonObject profile) {
-            return new ProfileKey(ProfileKey.account(string(profile, "account", "")),
+            return new ProfileKey(string(profile, "account", ""),
                 ProfileKey.Endpoint.parse(string(profile, "server", "")));
         }
 

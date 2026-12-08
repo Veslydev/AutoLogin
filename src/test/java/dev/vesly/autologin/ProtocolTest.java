@@ -36,6 +36,18 @@ import static org.junit.jupiter.api.Assertions.*;
 class ProtocolTest {
     private static final Vault.Secret INPUT = new Vault.Secret("FixturePassword735", "fixture@example.invalid");
 
+    @Test void recognizesOnlyNLoginExactInertSuggestions() {
+        var prompt = Component.text(Rules.NLOGIN_REGISTER);
+        var decorated = new ClientboundSystemChatPacket(prompt.clickEvent(ClickEvent.suggestCommand("/register ")), false);
+        assertNull(RawMessages.trigger(decorated));
+        assertEquals(Rules.NLOGIN_REGISTER, RawMessages.nLoginPrompt(decorated));
+        assertNull(RawMessages.nLoginPrompt(new ClientboundSystemChatPacket(prompt.clickEvent(ClickEvent.runCommand("/register ")), false)));
+        assertNull(RawMessages.nLoginPrompt(new ClientboundSystemChatPacket(prompt.clickEvent(ClickEvent.suggestCommand("/register extra")), false)));
+        assertNull(RawMessages.nLoginPrompt(new ClientboundSystemChatPacket(prompt.clickEvent(ClickEvent.suggestCommand("/login ")), false)));
+        assertNull(RawMessages.nLoginPrompt(new ClientboundSystemChatPacket(decorated.getContent(), true)));
+        assertNull(RawMessages.nLoginPrompt(new ClientboundSystemChatPacket(Component.text("<Player> ").append(decorated.getContent()), false)));
+    }
+
     @Test void usesOnlyLiteralNonOverlaySystemChat() {
         String turkish = "Lutfen giris komutunu kullanin \"/login <sifre>\"";
         var component = Component.text().append(Component.text(turkish, NamedTextColor.RED)).build();

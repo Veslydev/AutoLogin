@@ -37,6 +37,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -54,6 +55,13 @@ class RuntimeIntegrationTest {
     private static final String PLUGIN = System.getProperty("autologin.pluginJar");
     private static final String PAPER_PORT = System.getProperty("autologin.paperPort");
     private static final String PAPER_PHASE = System.getProperty("autologin.paperPhase", "CONFIGURATION");
+    private static final String PAPER_BACKEND = System.getProperty("autologin.paperBackend", "Paper/AuthMe");
+    private static final boolean PAPER_EMAIL = Boolean.getBoolean("autologin.paperEmail");
+    private static final boolean PAPER_EMAIL_ONLY = Boolean.getBoolean("autologin.paperEmailOnly");
+    private static final boolean PAPER_WRONG_PASSWORD = Boolean.getBoolean("autologin.paperWrongPassword");
+    private static final int BACKEND_PROTOCOL = Integer.getInteger("autologin.backendProtocol", 0);
+    private static final String NATIVE = System.getProperty("autologin.nativeBinary");
+    private static final String FIXTURE_EMAIL = "al-fixture@example.invalid";
     private static final InetAddress LOOPBACK = InetAddress.ofLiteral("127.0.0.1");
     private static final UUID OFFLINE_ID = UUID.fromString("12345678-1234-4321-8234-123456789abc");
 
@@ -97,28 +105,151 @@ class RuntimeIntegrationTest {
                 assertNull(proxy.vault.get(profile).pending());
                 assertEquals(Vault.Entry.EMPTY, proxy.vault.get(new ProfileKey(upstream.getId(), profile.server())));
                 assertFalse(proxy.contains(password), "Synthetic secret must not appear in Zenith output");
-                System.out.println("PASS: Zenith " + RELEASE_MC + " loaded AutoLogin; CONFIGURATION registration and GAME login verified over loopback.");
+                System.out.println("PASS: " + (NATIVE == null ? "Zenith JVM " : "Bundled Zenith native ") + RELEASE_MC
+                    + " loaded AutoLogin; CONFIGURATION registration and GAME login verified over loopback.");
             }
         }
     }
 
-    @Test void paperAuthMeRegistersAndLogsInWithTheSameSyntheticAccountName() throws Exception {
+    @Test void localDraftIsSubmittedThroughActualChatAndDialogWirePaths() throws Exception {
+        assumeTrue(RUNTIME != null && PLUGIN != null);
+        for (ProtocolState phase : List.of(ProtocolState.CONFIGURATION, ProtocolState.GAME)) {
+            Path dir = temporary.resolve(phase.name());
+            try (var listener = listener(); var proxy = new ProxyProcess(dir, listener.getLocalPort(), "ALDraft");
+                 var socket = listener.accept(); var wire = new Wire(socket)) {
+                var hello = wire.hello();
+                var profile = proxy.provision(hello, null);
+                var draft = new Vault.Secret("LoopbackDraft735", null);
+                proxy.vault.update(profile, ignored -> new Vault.Entry(null, null, draft));
+                wire.send(ProtocolState.LOGIN, loginFinished(new GameProfile(UUID.randomUUID(), hello.getUsername())));
+                assertInstanceOf(ServerboundLoginAcknowledgedPacket.class, wire.read(ProtocolState.LOGIN));
+                if (phase == ProtocolState.CONFIGURATION) {
+                    wire.send(phase, new ClientboundShowDialogConfigurationPacket(wire(config(Dialogs.LOGIN_ID, "password"))));
+                } else {
+                    wire.finishConfiguration();
+                    wire.send(phase, new ClientboundSystemChatPacket(Component.text("Local fixture login prompt"), false));
+                }
+                proxy.awaitExpected(profile, phase);
+                proxy.command("autologin submit draft login " + profile.account() + " " + profile.server());
+                proxy.await("Authorized one local submission");
+                if (phase == ProtocolState.CONFIGURATION) {
+                    var result = wire.waitFor(phase, ServerboundCustomClickActionPacket.class);
+                    assertEquals(Dialogs.LOGIN_ID, result.getId().asString());
+                    assertTrue(draft.password().equals(((CompoundTag) MNBTIO.read(result.getPayload())).getString("password")));
+                    wire.finishConfiguration();
+                } else {
+                    var result = wire.waitFor(phase, ServerboundChatCommandPacket.class);
+                    assertTrue(("login " + draft.password()).equals(result.getCommand()));
+                }
+                assertNull(proxy.vault.get(profile).active());
+                assertNull(proxy.vault.get(profile).draft());
+                wire.send(ProtocolState.GAME, new ClientboundSystemChatPacket(Component.text("Successful login!"), false));
+                proxy.await("Successful login!");
+                assertTrue(draft.equals(proxy.vault.get(profile).active()));
+                assertFalse(proxy.contains(draft.password()));
+            }
+        }
+        System.out.println("PASS: terminal-authorized draft verified for chat and CONFIGURATION dialog; no credential in output.");
+    }
+
+    @Test void bundledOrJvmRuntimeReusesAnOfflineVaultViaTheStandaloneEditor() throws Exception {
+        assumeTrue(RUNTIME != null && PLUGIN != null);
+        String name = "ALVault";
+        Path dir = temporary.resolve("editor-vault");
+        try (var listener = listener()) {
+            var key = new ProfileKey("offline:" + name, new ProfileKey.Endpoint("127.0.0.1", listener.getLocalPort()));
+            Vault.Secret credential = new Vault.Secret("EditorFixtureOnly735", null);
+            for (boolean first : List.of(true, false)) {
+                try (var proxy = new ProxyProcess(dir, listener.getLocalPort(), name);
+                     var socket = listener.accept(); var wire = new Wire(socket)) {
+                    var hello = wire.hello();
+                    proxy.provision(key, Rules.Preset.NONE);
+                    if (first) {
+                        proxy.vault.update(key, ignored -> new Vault.Entry(credential, null,
+                            new Vault.Secret("UnusedEditorDraft013", null)));
+                        Process editor = new ProcessBuilder(javaPath(), "-jar", PLUGIN, "clear-draft", key.account(), key.server().toString())
+                            .directory(dir.toFile()).redirectErrorStream(true).start();
+                        try {
+                            assertTrue(editor.waitFor(10, TimeUnit.SECONDS));
+                            assertEquals(0, editor.exitValue());
+                            String output = new String(editor.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                            assertTrue(output.contains("Local vault updated"));
+                            assertFalse(output.contains(credential.password()));
+                        } finally {
+                            if (editor.isAlive()) editor.destroyForcibly();
+                        }
+                        assertNull(proxy.vault.get(key).draft());
+                    }
+                    wire.send(ProtocolState.LOGIN, loginFinished(new GameProfile(UUID.randomUUID(), hello.getUsername())));
+                    assertInstanceOf(ServerboundLoginAcknowledgedPacket.class, wire.read(ProtocolState.LOGIN));
+                    wire.finishConfiguration();
+                    wire.send(ProtocolState.GAME, new ClientboundSystemChatPacket(Component.text("Local fixture login prompt"), false));
+                    var submit = wire.waitFor(ProtocolState.GAME, ServerboundChatCommandPacket.class);
+                    assertTrue(("login " + credential.password()).equals(submit.getCommand()));
+                    wire.send(ProtocolState.GAME, new ClientboundSystemChatPacket(Component.text("Successful login!"), false));
+                    proxy.await("Successful login!");
+                    assertTrue(credential.equals(proxy.vault.get(key).active()));
+                    assertFalse(proxy.contains(credential.password()));
+                }
+            }
+            if (NATIVE != null) {
+                try (var contents = Files.list(dir.resolve("plugins"))) {
+                    assertFalse(contents.anyMatch(path -> path.toString().endsWith(".jar")));
+                }
+            }
+        }
+        System.out.println("PASS: standalone editor and proxy shared the encrypted offline vault across fresh connections.");
+    }
+
+    @Test void pinnedBackendRegistersAndReusesTheExplicitOfflineProfileAfterReconnect() throws Exception {
         assumeTrue(RUNTIME != null && PLUGIN != null && PAPER_PORT != null,
             "Supply the runtime JAR and matching loopback Paper port for this test");
         int paperPort = Integer.parseInt(PAPER_PORT);
         String username = "AL" + UUID.randomUUID().toString().substring(0, 8);
-        Vault.Secret registered = paperJourney(paperPort, username, null, temporary.resolve("register"));
-        assertNotNull(registered);
-        assertTrue(registered.password().length() == 24);
-        assertEquals(registered, paperJourney(paperPort, username, registered, temporary.resolve("login")));
-        System.out.println("PASS: disposable Paper " + MC + "/AuthMe accepted synthetic registration and a separate headless login in " + PAPER_PHASE + ".");
+        try (var listener = listener()) {
+            var registered = paperJourney(listener, paperPort, username, true, false, temporary.resolve("offline"));
+            if (PAPER_EMAIL_ONLY) {
+                assertNull(registered.secret().password());
+                assertEquals(FIXTURE_EMAIL, registered.secret().email());
+                System.out.println("PASS: disposable AuthMe accepted email-only registration; no password was fabricated or activated.");
+                return;
+            }
+            assertEquals(PAPER_BACKEND.equals("Paper/OpeNLogin") ? 14 : 24, registered.secret().password().length());
+            if (PAPER_EMAIL) assertTrue(FIXTURE_EMAIL.equals(registered.secret().email()));
+            var login = paperJourney(listener, paperPort, username, false, false, temporary.resolve("offline"));
+            if (MC.equals("1.21.11")) assertNotEquals(registered.originalUuid(), login.originalUuid());
+            assertTrue(registered.secret().equals(login.secret()));
+            if (PAPER_WRONG_PASSWORD) {
+                assertEquals("GAME", PAPER_PHASE, "The wrong-password fixture uses the postjoin dialog with a prompt retry");
+                paperJourney(listener, paperPort, username, false, true, temporary.resolve("wrong"));
+            }
+        }
+        System.out.println("PASS: disposable " + PAPER_BACKEND + " accepted registration" + (PAPER_EMAIL ? " with required email" : "")
+            + " and a second login with the same opt-in offline profile in " + PAPER_PHASE + " via Zenith " + RELEASE_MC
+            + (BACKEND_PROTOCOL == 0 ? "." : " (translated backend protocol " + BACKEND_PROTOCOL + ")."));
     }
 
-    private static Vault.Secret paperJourney(int paperPort, String username, Vault.Secret credential, Path dir) throws Exception {
-        try (var listener = listener(); var proxy = new ProxyProcess(dir, listener.getLocalPort(), username);
+    private record PaperJourney(UUID originalUuid, Vault.Secret secret) {}
+
+    private static PaperJourney paperJourney(ServerSocket listener, int paperPort, String username, boolean register, boolean wrong,
+                                             Path dir) throws Exception {
+        Rules.Preset preset = switch (PAPER_BACKEND) {
+            case "Paper/OpeNLogin" -> Rules.Preset.OPENLOGIN_EN;
+            case "Paper/nLogin" -> Rules.Preset.NLOGIN_EN;
+            case "Paper/LibreLogin" -> Rules.Preset.LIBRELOGIN_EN;
+            case "Velocity/LimboAuth" -> Rules.Preset.LIMBOAUTH_EN;
+            default -> Rules.Preset.NONE;
+        };
+        try (var proxy = new ProxyProcess(dir, listener.getLocalPort(), username, BACKEND_PROTOCOL);
              var socket = listener.accept(); var wire = new Wire(socket); var paper = new Socket()) {
             var hello = wire.hello();
-            var key = proxy.provision(hello, credential);
+            var key = new ProfileKey("offline:" + username, new ProfileKey.Endpoint("127.0.0.1", listener.getLocalPort()));
+            var wrongCredential = new Vault.Secret("SyntheticWrongOnly739", null);
+            if (wrong) proxy.vault.update(key, ignored -> new Vault.Entry(wrongCredential, null, null));
+            if (register && (PAPER_EMAIL || PAPER_EMAIL_ONLY)) {
+                proxy.vault.update(key, ignored -> new Vault.Entry(new Vault.Secret(null, FIXTURE_EMAIL), null, null));
+            }
+            proxy.provision(key, preset);
             paper.connect(new InetSocketAddress(LOOPBACK, paperPort), 5000);
             var toPaper = paper.getOutputStream();
             for (byte[] frame : wire.initial) toPaper.write(frame);
@@ -126,17 +257,53 @@ class RuntimeIntegrationTest {
             Thread upstream = Thread.startVirtualThread(() -> transfer(socket, paper));
             Thread downstream = Thread.startVirtualThread(() -> transfer(paper, socket));
             try {
-                proxy.await(credential == null ? "Successfully registered!" : "Successful login!");
+                if (wrong) {
+                    proxy.await("Wrong password!");
+                    // This AuthMe fixture disconnects on a bad password. Preserve the original vault and observe the final result.
+                    proxy.await("Disconnected:");
+                    assertEquals(1, proxy.count("Wrong password!"));
+                    assertTrue(wrongCredential.equals(proxy.vault.get(key).active()));
+                    assertFalse(proxy.contains(wrongCredential.password()));
+                    System.out.println("PASS: real AuthMe disconnected on the synthetic wrong password; the vault was unchanged.");
+                    return null;
+                }
+                if (PAPER_EMAIL_ONLY) {
+                    proxy.await("Your account isn't activated yet, please check your emails!");
+                    var entry = proxy.vault.get(key);
+                    assertNotNull(entry.pending());
+                    assertEquals(new Vault.Secret(null, FIXTURE_EMAIL), entry.active());
+                    assertFalse(proxy.contains(FIXTURE_EMAIL));
+                    proxy.command("autologin status");
+                    proxy.await("Last submission phase: " + PAPER_PHASE);
+                    return new PaperJourney(hello.getProfileId(), entry.pending());
+                }
+                if (preset != Rules.Preset.NONE) {
+                    Rules.Signal prompt = register ? Rules.Signal.REGISTER_PROMPT : Rules.Signal.LOGIN_PROMPT;
+                    proxy.await(Rules.preset(preset).stream().filter(trigger -> trigger.signal() == prompt).findFirst().orElseThrow().text());
+                    proxy.command("autologin status");
+                    proxy.await("Enabled: true; profiles: 1; session:");
+                }
+                var signal = register ? Rules.Signal.REGISTER_SUCCESS : Rules.Signal.LOGIN_SUCCESS;
+                String success = preset == Rules.Preset.NONE ? (register ? "Successfully registered!" : "Successful login!")
+                    : Rules.preset(preset).stream().filter(trigger -> trigger.signal() == signal).findFirst().orElseThrow().text();
+                proxy.await(success);
                 awaitCondition(() -> {
-                    try { return proxy.vault.get(key).active() != null && proxy.vault.get(key).pending() == null; }
+                    try {
+                        var entry = proxy.vault.get(key);
+                        return entry.active() != null && entry.active().password() != null && entry.pending() == null;
+                    }
                     catch (IOException failure) { return false; }
                 }, "Paper auth result did not reach vault");
-                proxy.command("autologin status");
-                proxy.await("session: VERIFIED");
-                proxy.await("Last submission phase: " + PAPER_PHASE);
+                if (preset != Rules.Preset.LIMBOAUTH_EN) {
+                    proxy.command("autologin status");
+                    proxy.await("session: VERIFIED");
+                    proxy.await("Last submission phase: " + PAPER_PHASE);
+                }
                 var secret = proxy.vault.get(key).active();
                 assertFalse(proxy.contains(secret.password()), "Synthetic secret must not appear in Zenith output");
-                return secret;
+                if (PAPER_EMAIL) assertFalse(proxy.contains(FIXTURE_EMAIL));
+                assertEquals(Vault.Entry.EMPTY, proxy.vault.get(new ProfileKey(hello.getProfileId(), key.server())));
+                return new PaperJourney(hello.getProfileId(), secret);
             } finally {
                 paper.close();
                 socket.close();
@@ -166,6 +333,8 @@ class RuntimeIntegrationTest {
         return listener;
     }
 
+    private static String javaPath() { return Path.of(System.getProperty("java.home"), "bin", "java").toString(); }
+
     private static void awaitCondition(BooleanSupplier condition, String failure) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (!condition.getAsBoolean()) {
@@ -183,24 +352,30 @@ class RuntimeIntegrationTest {
         final Thread reader;
 
         ProxyProcess(Path dir, int port, String username) throws IOException {
+            this(dir, port, username, 0);
+        }
+
+        ProxyProcess(Path dir, int port, String username, int backendProtocol) throws IOException {
             this.port = port;
             Files.createDirectories(dir.resolve("plugins"));
             files = new PrivateFiles(dir.resolve(PrivateFiles.DIRECTORY));
             vault = new Vault(files);
-            Files.copy(Path.of(PLUGIN), dir.resolve("plugins").resolve(Path.of(PLUGIN).getFileName()));
+            if (NATIVE == null) Files.copy(Path.of(PLUGIN), dir.resolve("plugins").resolve(Path.of(PLUGIN).getFileName()), StandardCopyOption.REPLACE_EXISTING);
             Files.writeString(dir.resolve("config.json"), """
                 {"authentication":{"accountType":"offline","username":"%s","offlineUUID":"%s"},
                 "client":{"autoConnect":true,"bindAddress":"127.0.0.1","server":{"address":"127.0.0.1","port":%d},
-                  "viaversion":{"enabled":false},"extra":{"logChatMessages":true}},
+                  "viaversion":{"enabled":%s,"autoProtocolVersion":false,"protocolVersion":%d},"extra":{"logChatMessages":true}},
                 "server":{"enabled":false,"bind":{"address":"127.0.0.1","port":0},"healthCheck":false,
                   "connectionTestOnStart":false,"queueStatusRefreshWhileNotOn2b2t":false,"viaversion":{"enabled":false}},
                 "discord":{"enable":false},"database":{"enabled":false},"plugins":{"enabled":true}}
-                """.formatted(username, OFFLINE_ID, port));
+                """.formatted(username, OFFLINE_ID, port, backendProtocol != 0, backendProtocol));
             Files.writeString(dir.resolve("launch_config.json"), """
-                {"auto_update":false,"auto_update_launcher":false,"release_channel":"java.%s"}
-                """.formatted(RELEASE_MC));
-            process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-XX:ActiveProcessorCount=2", "-Xmx512m", "-jar", RUNTIME).directory(dir.toFile()).redirectErrorStream(true).start();
+                {"auto_update":false,"auto_update_launcher":false,"release_channel":"%s.%s"}
+                """.formatted(NATIVE == null ? "java" : "linux", RELEASE_MC));
+            ProcessBuilder start = NATIVE == null
+                ? new ProcessBuilder(javaPath(), "-XX:ActiveProcessorCount=2", "-Xmx512m", "-jar", RUNTIME)
+                : new ProcessBuilder(NATIVE, "-XX:ActiveProcessorCount=2", "-Xmx512m");
+            process = start.directory(dir.toFile()).redirectErrorStream(true).start();
             reader = Thread.startVirtualThread(() -> {
                 try (var input = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                     for (String line; (line = input.readLine()) != null;) {
@@ -216,22 +391,39 @@ class RuntimeIntegrationTest {
         }
 
         ProfileKey provision(ServerboundHelloPacket hello, Vault.Secret active) throws Exception {
-            await("Loading Plugin: autologin");
             var endpoint = new ProfileKey.Endpoint("127.0.0.1", port);
             var key = new ProfileKey(hello.getProfileId(), endpoint);
             if (active != null) vault.update(key, ignored -> new Vault.Entry(active, null, null));
+            provision(key, Rules.Preset.NONE);
+            return key;
+        }
+
+        void provision(ProfileKey key, Rules.Preset preset) throws Exception {
+            await("Loading Plugin: autologin");
+            String triggers = preset != Rules.Preset.NONE ? "\"preset\":\"" + preset.name() + "\"" : """
+                "triggers":[{"signal":"REGISTER_SUCCESS","text":"Successfully registered!"},
+                  {"signal":"LOGIN_SUCCESS","text":"Successful login!"},
+                  {"signal":"FAILURE","text":"Wrong password!"},
+                  {"signal":"LOGIN_PROMPT","text":"Local fixture login prompt"}]""";
             files.locked(() -> {
                 files.write("config.json", """
                     {"enabled":true,"profiles":[{"account":"%s","server":"%s","login":true,"register":true,
-                      "authmeDialogs":true,"delayMs":30,"triggers":[
-                        {"signal":"REGISTER_SUCCESS","text":"Successfully registered!"},
-                        {"signal":"LOGIN_SUCCESS","text":"Successful login!"}]}]}
-                    """.formatted(key.account(), key.server()).getBytes(StandardCharsets.UTF_8));
+                      "authmeDialogs":true,"autosave":true,"delayMs":30,%s}]}
+                    """.formatted(key.account(), key.server(), triggers).getBytes(StandardCharsets.UTF_8));
                 return null;
             });
             command("autologin config reload");
             await("Configuration reloaded.");
-            return key;
+        }
+
+        void awaitExpected(ProfileKey profile, ProtocolState phase) throws Exception {
+            String expected = "Expected: LOGIN in " + phase + " for " + profile;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!contains(expected) && System.nanoTime() - deadline < 0) {
+                command("autologin status");
+                Thread.sleep(80);
+            }
+            assertTrue(contains(expected), "No eligible local prompt appeared");
         }
 
         void command(String input) throws IOException {
@@ -241,8 +433,10 @@ class RuntimeIntegrationTest {
         }
 
         boolean contains(String value) {
-            synchronized (log) { return log.stream().anyMatch(line -> line.contains(value)); }
+            return count(value) != 0;
         }
+
+        long count(String value) { synchronized (log) { return log.stream().filter(line -> line.contains(value)).count(); } }
 
         void await(String expected) throws InterruptedException {
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(35);
@@ -284,6 +478,11 @@ class RuntimeIntegrationTest {
         ServerboundHelloPacket hello() throws IOException {
             assertInstanceOf(ClientIntentionPacket.class, capture(ProtocolState.HANDSHAKE));
             return assertInstanceOf(ServerboundHelloPacket.class, capture(ProtocolState.LOGIN));
+        }
+
+        void finishConfiguration() throws IOException {
+            send(ProtocolState.CONFIGURATION, new ClientboundFinishConfigurationPacket());
+            waitFor(ProtocolState.CONFIGURATION, ServerboundFinishConfigurationPacket.class);
         }
 
         private Packet capture(ProtocolState state) throws IOException {

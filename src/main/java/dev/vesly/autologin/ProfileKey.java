@@ -7,11 +7,24 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
 
-record ProfileKey(UUID account, Endpoint server) {
+record ProfileKey(String account, Endpoint server) {
     ProfileKey {
         Objects.requireNonNull(account);
         Objects.requireNonNull(server);
+        if (account.startsWith("offline:")) {
+            if (!account.substring("offline:".length()).matches("[A-Za-z0-9_]{3,16}")) {
+                throw new IllegalArgumentException("Invalid local offline name");
+            }
+        } else {
+            account = account(account).toString();
+        }
     }
+
+    ProfileKey(UUID account, Endpoint server) { this(account.toString(), server); }
+
+    boolean offline() { return account.startsWith("offline:"); }
+
+    ProfileKey at(Endpoint endpoint) { return new ProfileKey(account, endpoint); }
 
     record Endpoint(String host, int port) {
         Endpoint {
