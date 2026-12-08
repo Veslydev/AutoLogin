@@ -14,9 +14,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  native-26-3:
+  native-fixed-protocol:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mc: '26.3.0'
+            zenith: '3.8.2'
+            sha256: f18eca7ee9f7fc3dc606f6126cd30a01c077dcd1624b77a25a21d8194e21e20d
+          - mc: '1.21.11'
+            zenith: '3.4.7'
+            sha256: e3ea582a0af9fbe01eb8c7e468f8be7edc7b1a8d2e409c3d545381b04dc46682
+    env:
+      MC: ${{ matrix.mc }}
+      ZENITH: ${{ matrix.zenith }}
+      ZENITH_SHA: ${{ matrix.sha256 }}
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
@@ -42,10 +56,10 @@ jobs:
           cd "$RUNNER_TEMP/native-inputs"
           graal=graalvm-community-jdk-25i6-25.0.5.1_linux-x64_bin.tar.gz
           curl -fsSL --retry 3 "https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.6.5.1/$graal" -o "$graal"
-          curl -fsSL --retry 3 'https://github.com/rfresh2/ZenithProxy/releases/download/3.8.2%2Bjava.26.3.0/ZenithProxy.jar' -o ZenithProxy.jar
+          curl -fsSL --retry 3 "https://github.com/rfresh2/ZenithProxy/releases/download/${ZENITH}%2Bjava.${MC}/ZenithProxy.jar" -o ZenithProxy.jar
           printf '%s  %s\n' \
             d792848db26f1602f0a5cf2cd9279d9a652d32ab450d891ce616c9ca67e359d0 "$graal" \
-            f18eca7ee9f7fc3dc606f6126cd30a01c077dcd1624b77a25a21d8194e21e20d ZenithProxy.jar | sha256sum -c --strict
+            "$ZENITH_SHA" ZenithProxy.jar | sha256sum -c --strict
           mkdir graal
           tar xzf "$graal" -C graal --strip-components=1
           graal/bin/native-image --version | tee -a "$RUNNER_TEMP/native-report/runner.txt"
@@ -70,13 +84,13 @@ jobs:
           printf 'Measured available memory: %s MiB; Native Image heap cap: %s GiB.\n' "$available" "$heap" | tee "$RUNNER_TEMP/native-report/build.log"
           input="$RUNNER_TEMP/native-inputs"
           /usr/bin/time -v timeout --kill-after=20s 27m ./gradlew --no-daemon --max-workers=1 --console=plain \
-            -PzenithRuntimeJar="$input/ZenithProxy.jar" -PgraalVmHome="$input/graal" \
+            -Pmc="$MC" -PzenithRuntimeJar="$input/ZenithProxy.jar" -PgraalVmHome="$input/graal" -PnativeFixedProtocol=true \
             -PnativeBuilderHeapGiB="$heap" -PtestNative=true build 2>&1 | tee -a "$RUNNER_TEMP/native-report/build.log"
           sha256sum build/native/AutoLogin-* build/libs/AutoLogin-*.jar | tee "$RUNNER_TEMP/native-report/SHA256SUMS"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: native-26.3.0-report
+          name: native-${{ matrix.mc }}-report
           path: |
             ${{ runner.temp }}/native-report/
             build/test-results/test/
@@ -84,7 +98,7 @@ jobs:
           retention-days: 7
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: AutoLogin-native-26.3.0-linux-x64
+          name: AutoLogin-native-${{ matrix.mc }}-linux-x64-fixed-protocol
           path: build/native/AutoLogin-*
           if-no-files-found: error
           retention-days: 7
