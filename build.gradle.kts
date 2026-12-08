@@ -114,6 +114,9 @@ tasks.test {
     providers.gradleProperty("backendProtocol").orNull?.let { systemProperty("autologin.backendProtocol", it) }
     providers.gradleProperty("controllerPaperPort").orNull?.let { systemProperty("autologin.controllerPaperPort", it) }
     providers.gradleProperty("controllerPaperChat").orNull?.let { systemProperty("autologin.controllerPaperChat", it) }
+    providers.gradleProperty("controllerTrustedLocal").orNull?.let { systemProperty("autologin.controllerTrustedLocal", it) }
+    providers.gradleProperty("terminalPaperPort").orNull?.let { systemProperty("autologin.terminalPaperPort", it) }
+    providers.gradleProperty("terminalPaperChat").orNull?.let { systemProperty("autologin.terminalPaperChat", it) }
     val suppliedNative = providers.gradleProperty("nativeTestBinary").orNull
     check(suppliedNative == null || !providers.gradleProperty("testNative").isPresent) {
         "Choose either a supplied nativeTestBinary or testNative to build one"

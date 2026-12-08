@@ -15,7 +15,9 @@ public final class AutoLogin implements ZenithProxyPlugin {
         } catch (IOException | RuntimeException invalid) {
             api.getLogger().warn("AutoLogin configuration unavailable; automation is disabled. Use autologin config validate.");
         }
-        api.registerModule(new AutoLoginModule(engine));
+        var module = new AutoLoginModule(engine);
+        api.registerModule(module);
         api.registerCommand(new AutoLoginCommand(engine, config));
+        api.registerCommand(new TerminalSayCommand(engine, module));
     }
 }

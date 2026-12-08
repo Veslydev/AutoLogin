@@ -55,15 +55,21 @@ final class AutoLoginModule extends Module {
     private boolean controllerCommand(ServerSession session, String text) {
         var controller = ControllerAuthentication.authorized(session);
         var connection = upstream;
-        return controller != null && connection != null && engine.controllerCommand(connection, controller,
+        if (connection == null) return false;
+        if (controller != null) return engine.controllerCommand(connection, controller,
             () -> controller.equals(ControllerAuthentication.authorized(session)), text);
+        return ControllerAuthentication.trustedLocal(session) && engine.controllerCommand(connection, null,
+            () -> ControllerAuthentication.trustedLocal(session), text);
     }
+
+    boolean terminalCommand(String text) { return engine.terminalCommand(upstream, text); }
 
     private void showHeldGameDialog(ServerSession session) {
         var controller = ControllerAuthentication.authorized(session);
         Upstream connection = upstream;
         HeldGameDialog held = connection == null ? null : connection.heldGameDialog;
-        if (controller != null && held != null && engine.showHeldGameDialog(connection, controller, held.prompt)) {
+        if (held != null && (controller != null || ControllerAuthentication.trustedLocal(session))
+            && engine.showHeldGameDialog(connection, controller, held.prompt)) {
             session.send(held.packet);
         }
     }
@@ -125,8 +131,9 @@ final class AutoLoginModule extends Module {
         if (connection != null) {
             var holder = packet.getDialog();
             Prompt prompt = holder.isCustom() ? Dialogs.parse(GAME, holder.custom()) : null;
-            connection.heldGameDialog = prompt == null || ControllerAuthentication.authorized(Proxy.getInstance().getCurrentPlayer().get()) != null
-                ? null : new HeldGameDialog(prompt, packet);
+            var controller = Proxy.getInstance().getCurrentPlayer().get();
+            connection.heldGameDialog = prompt == null || ControllerAuthentication.authorized(controller) != null
+                || ControllerAuthentication.trustedLocal(controller) ? null : new HeldGameDialog(prompt, packet);
             engine.dialog(connection, GAME, prompt);
         }
         return packet;
@@ -270,6 +277,10 @@ final class AutoLoginModule extends Module {
 
         @Override public boolean hasController(java.util.UUID uuid) {
             return uuid.equals(ControllerAuthentication.authorized(Proxy.getInstance().getCurrentPlayer().get()));
+        }
+
+        @Override public boolean hasTrustedLocalController() {
+            return ControllerAuthentication.trustedLocal(Proxy.getInstance().getCurrentPlayer().get());
         }
 
         @Override public boolean current() {

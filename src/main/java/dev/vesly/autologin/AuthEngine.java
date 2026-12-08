@@ -30,6 +30,7 @@ final class AuthEngine {
         ProfileKey target();
         default ProfileKey offlineTarget() { return null; }
         default boolean hasController(UUID uuid) { return false; }
+        default boolean hasTrustedLocalController() { return false; }
         boolean current();
         boolean ready(Phase phase);
         boolean packetLogging();
@@ -45,7 +46,7 @@ final class AuthEngine {
         Phase lastSentPhase;
         Ticket ticket;
         Authorization authorization;
-        ControllerCapture controllerCapture;
+        CapturedSubmission capturedSubmission;
         Flight flight;
         boolean failed;
         boolean enteredGame;
@@ -57,16 +58,16 @@ final class AuthEngine {
         void clearTicket() {
             ticket = null;
             authorization = null;
-            controllerCapture = null;
+            capturedSubmission = null;
         }
     }
 
     private record Ticket(ProfileKey key, Settings.Profile profile, Prompt prompt, long deadline) {}
     private record Authorization(Manual source, Vault.Entry entry) {}
-    private record ControllerCapture(Vault.Secret secret, BooleanSupplier current) {}
+    private record CapturedSubmission(Vault.Secret secret, BooleanSupplier current) {}
     record Expected(ProfileKey key, Action action, Phase phase) {}
     private record Flight(Ticket ticket, Vault.Entry vaultBefore, Vault.Secret candidate, boolean promote,
-                          long deadline, BooleanSupplier controllerCurrent) {
+                          long deadline, BooleanSupplier submitterCurrent) {
         @Override public String toString() { return "[redacted auth attempt]"; }
     }
 
@@ -242,9 +243,10 @@ final class AuthEngine {
     }
 
     private void offer(Session state, ProfileKey key, Settings.Profile profile, Prompt prompt) {
-        boolean controllerFlow = prompt.phase() == Phase.GAME && profile.autosaveController() != null
-            && key.server().equals(state.connection.target().server());
-        if (state.failed || (!profile.allows(prompt.action()) && !controllerFlow) || state.attempted.contains(prompt.action())) return;
+        boolean manualFlow = prompt.phase() == Phase.GAME && key.server().equals(state.connection.target().server())
+            && (profile.autosaveController() != null || profile.terminalAutosave()
+                || (profile.trustedLocalAutosave() && state.connection.offlineTarget() != null));
+        if (state.failed || (!profile.allows(prompt.action()) && !manualFlow) || state.attempted.contains(prompt.action())) return;
         if (state.ticket != null && state.ticket.prompt.equals(prompt)) return;
         // Only an explicit login prompt can follow an in-flight registration, and still needs verified registration.
         if (state.flight != null && (state.flight.ticket.prompt.action() != Action.REGISTER || prompt.action() != Action.LOGIN)) return;
@@ -274,7 +276,7 @@ final class AuthEngine {
 
     synchronized boolean manual(Manual source, ProfileKey key, Action action) {
         Session state = session;
-        if (state == null || state.ticket == null || state.authorization != null || state.controllerCapture != null) return false;
+        if (state == null || state.ticket == null || state.authorization != null || state.capturedSubmission != null) return false;
         Ticket ticket = state.ticket;
         if (!ticket.key.equals(key) || ticket.prompt.action() != action || !ticket.profile.autosave()
             || !ticket.profile.allows(action) || !valid(state, ticket) || state.connection.packetLogging()) return false;
@@ -299,10 +301,12 @@ final class AuthEngine {
     private synchronized void submit(Session state, Ticket ticket, boolean authorized) {
         if (!valid(state, ticket)) return;
         Authorization authorization = state.authorization;
-        if (authorized != (authorization != null) || state.controllerCapture != null) return;
+        if (authorized != (authorization != null) || state.capturedSubmission != null) return;
         if (!authorized && (!ticket.profile.allows(ticket.prompt.action())
-            || (ticket.profile.autosaveController() != null && ticket.key.server().equals(state.connection.target().server())
-                && state.connection.hasController(ticket.profile.autosaveController())))) return;
+            || (ticket.key.server().equals(state.connection.target().server())
+                && ((ticket.profile.autosaveController() != null && state.connection.hasController(ticket.profile.autosaveController()))
+                    || (ticket.profile.trustedLocalAutosave() && state.connection.offlineTarget() != null
+                        && state.connection.hasTrustedLocalController()))))) return;
         if (state.connection.packetLogging()) {
             state.clearTicket();
             state.status = Status.PACKET_LOGGING;
@@ -365,30 +369,55 @@ final class AuthEngine {
     synchronized boolean controllerCommand(Connection connection, UUID controller, BooleanSupplier controllerCurrent, String command) {
         Session state = session;
         if (state == null || state.connection != connection || state.ticket == null || state.authorization != null
-            || state.controllerCapture != null) return false;
+            || state.capturedSubmission != null) return false;
         Ticket ticket = state.ticket;
-        if (!controller.equals(ticket.profile.autosaveController()) || !ticket.key.server().equals(connection.target().server())
+        if (!controllerAllowed(connection, ticket.profile, controller) || !ticket.key.server().equals(connection.target().server())
             || ticket.prompt.phase() != Phase.GAME || connection.packetLogging() || !valid(state, ticket)
             || !controllerCurrent.getAsBoolean()) return false;
+        return capture(state, ticket, controllerCurrent, command);
+    }
+
+    synchronized boolean recognizesTerminalCommand(String name) {
+        return name.equals("login") || name.equals("register")
+            || settings.profiles().values().stream().anyMatch(profile -> profile.terminalAutosave()
+                && (name.equals(profile.loginCommand()) || name.equals(profile.registerCommand())));
+    }
+
+    synchronized boolean terminalCommand(Connection connection, String command) {
+        Session state = session;
+        if (connection == null || state == null || state.connection != connection || state.ticket == null
+            || state.authorization != null || state.capturedSubmission != null) return false;
+        Ticket ticket = state.ticket;
+        if (!ticket.profile.terminalAutosave() || !ticket.key.server().equals(connection.target().server())
+            || !valid(state, ticket) || connection.packetLogging()) return false;
+        return capture(state, ticket, connection::current, command);
+    }
+
+    private boolean capture(Session state, Ticket ticket, BooleanSupplier submitterCurrent, String command) {
         Vault.Secret secret = ticket.prompt.parseControllerCommand(command);
         if (secret == null) return false;
-        state.controllerCapture = new ControllerCapture(secret, controllerCurrent);
-        connection.schedule(0, () -> submitController(state, ticket));
+        state.capturedSubmission = new CapturedSubmission(secret, submitterCurrent);
+        state.connection.schedule(0, () -> submitCaptured(state, ticket));
         return true;
     }
 
     synchronized boolean showHeldGameDialog(Connection connection, UUID controller, Prompt prompt) {
         Session state = session;
-        if (state == null || state.connection != connection || state.ticket == null || state.controllerCapture != null) return false;
+        if (state == null || state.connection != connection || state.ticket == null || state.capturedSubmission != null) return false;
         Ticket ticket = state.ticket;
         return ticket.prompt.equals(prompt) && prompt.route() == Prompt.Route.DIALOG_COMMAND
-            && controller.equals(ticket.profile.autosaveController()) && ticket.key.server().equals(connection.target().server())
+            && controllerAllowed(connection, ticket.profile, controller) && ticket.key.server().equals(connection.target().server())
             && !connection.packetLogging() && valid(state, ticket);
     }
 
-    private synchronized void submitController(Session state, Ticket ticket) {
-        if (!valid(state, ticket) || state.controllerCapture == null) return;
-        ControllerCapture capture = state.controllerCapture;
+    private static boolean controllerAllowed(Connection connection, Settings.Profile profile, UUID controller) {
+        return controller == null ? profile.trustedLocalAutosave() && connection.offlineTarget() != null
+            : controller.equals(profile.autosaveController());
+    }
+
+    private synchronized void submitCaptured(Session state, Ticket ticket) {
+        if (!valid(state, ticket) || state.capturedSubmission == null) return;
+        CapturedSubmission capture = state.capturedSubmission;
         if (!capture.current.getAsBoolean() || state.connection.packetLogging()) {
             state.clearTicket();
             state.status = Status.LOCAL_INPUT_CHANGED;
@@ -413,7 +442,7 @@ final class AuthEngine {
     private boolean dispatch(Session state, Flight flight, Prompt.Submission submission) {
         Ticket ticket = flight.ticket;
         if (!valid(state, ticket) || state.connection.packetLogging()
-            || (flight.controllerCurrent != null && !flight.controllerCurrent.getAsBoolean())) return false;
+            || (flight.submitterCurrent != null && !flight.submitterCurrent.getAsBoolean())) return false;
         Prompt prompt = ticket.prompt;
         state.attempted.add(prompt.action());
         state.clearTicket();
@@ -459,7 +488,7 @@ final class AuthEngine {
         Flight flight = state.flight;
         if (flight == null || flight.ticket.prompt.action() != action || expired(flight.deadline) || !state.connection.current()) return;
         state.flight = null;
-        if (flight.controllerCurrent != null && (!flight.controllerCurrent.getAsBoolean() || state.connection.packetLogging())) {
+        if (flight.submitterCurrent != null && (!flight.submitterCurrent.getAsBoolean() || state.connection.packetLogging())) {
             state.clearTicket();
             state.status = Status.LOCAL_INPUT_CHANGED;
             return;
@@ -469,7 +498,7 @@ final class AuthEngine {
                 Vault.Entry prior = flight.vaultBefore;
                 Vault.Entry result = vault.update(flight.ticket.key, current -> {
                     if (!state.connection.current() || expired(flight.deadline) || !flight.ticket.key.equals(configuredKey(state.connection))
-                        || (flight.controllerCurrent != null && (!flight.controllerCurrent.getAsBoolean() || state.connection.packetLogging()))
+                        || (flight.submitterCurrent != null && (!flight.submitterCurrent.getAsBoolean() || state.connection.packetLogging()))
                         || !Objects.equals(prior.active(), current.active()) || !Objects.equals(prior.pending(), current.pending())) return current;
                     var pending = Objects.equals(flight.candidate, current.pending()) ? null : current.pending();
                     return new Vault.Entry(flight.candidate, pending, current.draft());

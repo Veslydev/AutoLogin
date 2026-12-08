@@ -36,6 +36,7 @@ final class AutoLoginCommand extends Command {
         "server delay <account> <host:port> <0-3000>",
         "server <preset|layout|login-command|register-command> <account> <host:port> <value>",
         "server controller-autosave <account> <host:port> <verified UUID|off>",
+        "server <terminal-autosave|trusted-local-autosave> <account> <host:port> <true|false>",
         "alias list <account> <host:port> [page]",
         "alias <add|remove> <account> <host:port> <alias:port>",
         "trigger list <account> <host:port> [page]",
@@ -104,9 +105,11 @@ final class AutoLoginCommand extends Command {
             "Delay: " + profile.delayMs() + " ms; preset: " + profile.preset() + "; layout: " + profile.registerLayout(),
             "Commands: " + profile.loginCommand() + ", " + profile.registerCommand(),
             "Controller autosave: " + (profile.autosaveController() == null ? "off" : profile.autosaveController()),
+            "Terminal autosave: " + profile.terminalAutosave() + "; trusted local/offline autosave: " + profile.trustedLocalAutosave(),
             "Aliases: " + profile.aliases().size() + "; exact triggers: " + profile.triggers().size()
                 + "; partial prompts: " + profile.partialPrompts().size()))))));
-        for (var toggle : Map.of("login", "login", "register", "register", "autosave", "autosave", "dialogs", "authmeDialogs").entrySet()) {
+        for (var toggle : Map.of("login", "login", "register", "register", "autosave", "autosave", "dialogs", "authmeDialogs",
+                "terminal-autosave", "terminalAutosave", "trusted-local-autosave", "trustedLocalAutosave").entrySet()) {
             node.then(branch(toggle.getKey()).then(profileArgs(endpoint("server").then(arg("value", bool())
                 .executes(ctx -> editProfile(ctx, profile -> profile.addProperty(toggle.getValue(), getBool(ctx, "value"))))))));
         }
@@ -211,6 +214,7 @@ final class AutoLoginCommand extends Command {
         var controller = ControllerAuthentication.authorized(player);
         text += "\nVerified GAME controller: " + (controller == null ? "none" : controller);
         if (controller == null && player != null) text += " (" + ControllerAuthentication.status(player) + ")";
+        if (ControllerAuthentication.trustedLocal(player)) text += "\nTrusted local/offline GAME controller: active (not verified)";
         var expected = engine.expected();
         if (expected != null) {
             text += "\nExpected: " + expected.action() + " in " + expected.phase() + " for " + expected.key();

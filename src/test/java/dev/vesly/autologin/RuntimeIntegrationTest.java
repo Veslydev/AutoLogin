@@ -63,6 +63,9 @@ class RuntimeIntegrationTest {
     private static final boolean PAPER_WRONG_PASSWORD = Boolean.getBoolean("autologin.paperWrongPassword");
     private static final Integer CONTROLLER_PORT = Integer.getInteger("autologin.controllerPaperPort");
     private static final boolean CONTROLLER_CHAT = Boolean.getBoolean("autologin.controllerPaperChat");
+    private static final boolean TRUSTED_LOCAL = Boolean.getBoolean("autologin.controllerTrustedLocal");
+    private static final Integer TERMINAL_PORT = Integer.getInteger("autologin.terminalPaperPort");
+    private static final boolean TERMINAL_CHAT = Boolean.getBoolean("autologin.terminalPaperChat");
     private static final int BACKEND_PROTOCOL = Integer.getInteger("autologin.backendProtocol", 0);
     private static final String NATIVE = System.getProperty("autologin.nativeBinary");
     private static final String FIXTURE_EMAIL = "al-fixture@example.invalid";
@@ -215,7 +218,7 @@ class RuntimeIntegrationTest {
         try (var authority = new FixtureSessionAuthority(temporary); var listener = listener()) {
             var local = new ProfileKey("offline:" + name, new ProfileKey.Endpoint("127.0.0.1", listener.getLocalPort()));
             Path dir = temporary.resolve("controller-runtime");
-            for (int stage = 0; stage < 6; stage++) {
+            for (int stage : TRUSTED_LOCAL ? List.of(0, 2, 4, 5) : List.of(0, 1, 2, 3, 4, 5)) {
                 boolean register = stage == 0;
                 boolean wrongController = stage == 1;
                 boolean packetLogging = stage == 2;
@@ -225,12 +228,12 @@ class RuntimeIntegrationTest {
                 int port;
                 try (var reserve = listener()) { port = reserve.getLocalPort(); }
                 try (var proxy = new ProxyProcess(dir, listener.getLocalPort(), name, 0,
-                         new Downstream(port, authority.javaOptions(), !unverified, packetLogging));
+                         new Downstream(port, authority.javaOptions(), !unverified && !TRUSTED_LOCAL, packetLogging));
                      var socket = listener.accept(); var wire = new Wire(socket);
                      var paper = new Socket(LOOPBACK, CONTROLLER_PORT)) {
                     wire.hello();
                     proxy.controllerProfile(local, owner, headless);
-                    if (stage == 1) proxy.vault.update(local, ignored -> Vault.Entry.EMPTY);
+                    if (stage == (TRUSTED_LOCAL ? 2 : 1)) proxy.vault.update(local, ignored -> Vault.Entry.EMPTY);
                     for (byte[] frame : wire.initial) paper.getOutputStream().write(frame);
                     paper.getOutputStream().flush();
                     Thread toPaper = Thread.startVirtualThread(() -> transfer(socket, paper));
@@ -247,7 +250,9 @@ class RuntimeIntegrationTest {
                                     connectedController, authority, unverified ? owner : null)) {
                                 assertTrue(actor.ready.await(25, TimeUnit.SECONDS), () -> "Owner did not reach GAME: " + actor.loginTrace
                                     + "; auth fixture: " + proxy.connectionDiagnostics());
-                                if (!unverified) proxy.awaitController(connectedController);
+                                if (TRUSTED_LOCAL) proxy.awaitStatus("Trusted local/offline GAME controller: active (not verified)",
+                                    "Expected the trusted local access boundary");
+                                else if (!unverified) proxy.awaitController(connectedController);
                                 else proxy.awaitStatus("Verified GAME controller: none (Zenith downstream verification is disabled)",
                                     "An offline claim must not be accepted as the controller UUID");
                                 proxy.awaitExpected(local, ProtocolState.GAME, expected);
@@ -280,7 +285,73 @@ class RuntimeIntegrationTest {
                 }
             }
         }
-        System.out.println("PASS: authenticated downstream controller registered and logged in manually; logging, a claimed offline UUID, another verified controller and a spectator did not save; headless reconnect used the saved vault.");
+        System.out.println(TRUSTED_LOCAL
+            ? "PASS: trusted loopback offline controller with whitelist off registered and logged in manually; logging and spectator did not save; headless reconnect used the vault."
+            : "PASS: authenticated downstream controller registered and logged in manually; logging, a claimed offline UUID, another verified controller and a spectator did not save; headless reconnect used the saved vault.");
+    }
+
+    @Test void normalTerminalSaySavesOnlyAfterRealAuthMeSuccess() throws Exception {
+        assumeTrue(RUNTIME != null && PLUGIN != null && TERMINAL_PORT != null,
+            "Supply a loopback Paper/AuthMe GAME backend with terminalPaperPort");
+        String name = "ALT" + UUID.randomUUID().toString().substring(0, 8);
+        var secret = new Vault.Secret("LocalTerminalFixture975", null);
+        String rejected = "LocalTerminalWrong246";
+        try (var listener = listener()) {
+            var local = new ProfileKey("offline:" + name, new ProfileKey.Endpoint("127.0.0.1", listener.getLocalPort()));
+            for (int stage = 0; stage < 5; stage++) {
+                boolean register = stage == 0;
+                boolean packetLogging = stage == 1;
+                boolean wrong = stage == 2;
+                boolean headless = stage == 4;
+                Path dir = temporary.resolve("terminal-runtime");
+                try (var proxy = new ProxyProcess(dir, listener.getLocalPort(), name, 0,
+                         new Downstream(0, List.of(), true, packetLogging));
+                     var socket = listener.accept(); var wire = new Wire(socket);
+                     var paper = new Socket(LOOPBACK, TERMINAL_PORT)) {
+                    wire.hello();
+                    proxy.terminalProfile(local, headless);
+                    for (byte[] frame : wire.initial) paper.getOutputStream().write(frame);
+                    paper.getOutputStream().flush();
+                    Thread toPaper = Thread.startVirtualThread(() -> transfer(socket, paper));
+                    Thread toProxy = Thread.startVirtualThread(() -> transfer(paper, socket));
+                    try {
+                        if (headless) {
+                            proxy.await("Successful login!");
+                        } else {
+                            proxy.awaitExpected(local, ProtocolState.GAME, register ? Action.REGISTER : Action.LOGIN);
+                            var savedBefore = proxy.vault.get(local);
+                            String command = TERMINAL_CHAT ? (register ? "reg" : "l") : (register ? "register" : "login");
+                            String word = wrong ? rejected : secret.password();
+                            String say = register ? "say" : (wrong ? "sendMessage" : (stage == 3 ? "m" : "say"));
+                            proxy.command(say + " /" + command + " " + word + (register ? " " + word : ""));
+                            if (packetLogging) {
+                                proxy.await("Zenith packet logging is enabled.");
+                                assertEquals(savedBefore, proxy.vault.get(local));
+                                assertFalse(proxy.contains("Successful login!"));
+                            } else if (wrong) {
+                                proxy.await("Wrong password!");
+                                assertEquals(savedBefore, proxy.vault.get(local));
+                            } else {
+                                proxy.await("AutoLogin: terminal auth queued");
+                                proxy.await(register ? "Successfully registered!" : "Successful login!");
+                                assertTrue(secret.equals(proxy.vault.get(local).active()));
+                            }
+                        }
+                        assertFalse(proxy.contains(secret.password()));
+                        assertFalse(proxy.contains(rejected));
+                        try (var paths = Files.walk(dir)) {
+                            assertFalse(paths.anyMatch(path -> path.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith("history")));
+                        }
+                    } finally {
+                        paper.close();
+                        socket.close();
+                        toPaper.join(1000);
+                        toProxy.join(1000);
+                    }
+                }
+            }
+        }
+        System.out.println("PASS: real terminal say registered and logged in, headless reconnect used the saved vault, rejection and logging did not overwrite it, and output contained neither synthetic password.");
     }
 
     @Test void pinnedBackendRegistersAndReusesTheExplicitOfflineProfileAfterReconnect() throws Exception {
@@ -457,12 +528,13 @@ class RuntimeIntegrationTest {
                   "connectionTestOnStart":false,"queueStatusRefreshWhileNotOn2b2t":false,"viaversion":{"enabled":false},
                   "extra":{"whitelist":{"enable":false,"autoAddClient":false}},"spectator":{"whitelistEnabled":false},
                   "ping":{"lanBroadcast":false},"loginRateLimiter":{"enabled":false}},
-                "inGameCommands":{"enable":false},"debug":{"packetLog":{"enabled":%s,
+                "inGameCommands":{"enable":false},"interactiveTerminal":{"alwaysOnCompletions":false,"logToDiscord":true},
+                 "debug":{"packetLog":{"enabled":%s,
                   "packetFilterList":["clientintentionpacket"],"serverPacketLog":{"received":true,"receivedBody":true},
                   "clientPacketLog":{"preSent":true,"preSentBody":true}}},
                 "discord":{"enable":false},"database":{"enabled":false},"plugins":{"enabled":true}}
                 """.formatted(username, OFFLINE_ID, port, backendProtocol != 0, backendProtocol,
-                    downstream != null, downstream == null ? 0 : downstream.port, downstream == null || downstream.verify,
+                    downstream != null && downstream.port != 0, downstream == null ? 0 : downstream.port, downstream == null || downstream.verify,
                     downstream != null && downstream.packetLogging));
             Files.writeString(dir.resolve("launch_config.json"), """
                 {"auto_update":false,"auto_update_launcher":false,"release_channel":"%s.%s"}
@@ -539,12 +611,30 @@ class RuntimeIntegrationTest {
             files.locked(() -> {
                 files.write("config.json", """
                     {"enabled":true,"profiles":[{"account":"%s","server":"%s","login":%s,"register":false,
-                      "authmeDialogs":true,"autosaveController":"%s","delayMs":50,"loginCommand":"%s","registerCommand":"%s",
+                      "authmeDialogs":true,"autosaveController":"%s","trustedLocalAutosave":%s,"delayMs":50,"loginCommand":"%s","registerCommand":"%s",
                       "triggers":[{"signal":"REGISTER_SUCCESS","text":"Successfully registered!"},
                         {"signal":"LOGIN_SUCCESS","text":"Successful login!"},{"signal":"FAILURE","text":"Wrong password!"}],
                       "partialPrompts":[{"signal":"REGISTER_PROMPT","text":"register to the server"},
                         {"signal":"LOGIN_PROMPT","text":"login with the command"}]}]}
-                    """.formatted(key.account(), key.server(), headless, owner, CONTROLLER_CHAT ? "l" : "login", CONTROLLER_CHAT ? "reg" : "register")
+                    """.formatted(key.account(), key.server(), headless, owner, TRUSTED_LOCAL, CONTROLLER_CHAT ? "l" : "login", CONTROLLER_CHAT ? "reg" : "register")
+                    .getBytes(StandardCharsets.UTF_8));
+                return null;
+            });
+            command("autologin config reload");
+            await("Configuration reloaded.");
+        }
+
+        void terminalProfile(ProfileKey key, boolean headless) throws Exception {
+            await("Loading Plugin: autologin");
+            files.locked(() -> {
+                files.write("config.json", """
+                    {"enabled":true,"profiles":[{"account":"%s","server":"%s","login":%s,"register":false,
+                      "authmeDialogs":true,"terminalAutosave":true,"delayMs":50,"loginCommand":"%s","registerCommand":"%s",
+                      "triggers":[{"signal":"REGISTER_SUCCESS","text":"Successfully registered!"},
+                        {"signal":"LOGIN_SUCCESS","text":"Successful login!"},{"signal":"FAILURE","text":"Wrong password!"}],
+                      "partialPrompts":[{"signal":"REGISTER_PROMPT","text":"register to the server"},
+                        {"signal":"LOGIN_PROMPT","text":"login with the command"}]}]}
+                    """.formatted(key.account(), key.server(), headless, TERMINAL_CHAT ? "l" : "login", TERMINAL_CHAT ? "reg" : "register")
                     .getBytes(StandardCharsets.UTF_8));
                 return null;
             });

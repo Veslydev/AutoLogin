@@ -20,6 +20,8 @@ import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.Serverbound
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.ServerboundChatCommandSignedPacket;
 
 import java.util.UUID;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 
@@ -28,7 +30,7 @@ import static com.zenith.Globals.CONFIG;
 /** Observes the keyed login path in both pinned Zenith builds without trusting the Hello UUID. */
 final class ControllerAuthentication {
     private static final String GATE = "autologin-controller-gate";
-    private enum Login { HELLO, CHALLENGE, KEY, FINISHED, DENIED }
+    private enum Login { HELLO, CHALLENGE, KEY, FINISHED, LOCAL_HELLO, LOCAL_FINISHED, DENIED }
     private static final AttributeKey<Login> LOGIN = AttributeKey.valueOf("autologin-controller-login");
     private static final AttributeKey<UUID> VERIFIED = AttributeKey.valueOf("autologin-controller-uuid");
 
@@ -36,7 +38,11 @@ final class ControllerAuthentication {
         return PacketHandlerCodec.serverBuilder().setId("autologin-controller").setPriority(100)
             .state(ProtocolState.LOGIN, PacketHandlerStateCodec.serverBuilder()
                 .inbound(ServerboundHelloPacket.class, (packet, session) -> {
-                    advance(session, null, Login.HELLO);
+                    if (CONFIG.server.verifyUsers) advance(session, null, Login.HELLO);
+                    else if (!session.isTransferring() && localBoundary(session)
+                        && session.getChannel().attr(LOGIN).compareAndSet(null, Login.LOCAL_HELLO)) {
+                        // The unencrypted login is remembered as local access, never as authenticated identity.
+                    } else deny(session);
                     return packet;
                 })
                 .outbound(ClientboundHelloPacket.class, (packet, session) -> {
@@ -73,17 +79,20 @@ final class ControllerAuthentication {
     private static void finish(ServerSession session, BiPredicate<ServerSession, String> command) {
         // The only direct login path sending an authentication challenge is the keyed UserAuthTask.
         // Reaching LoginFinished after that exchange means Zenith obtained hasJoined's GameProfile.
-        if (!advance(session, Login.KEY, Login.FINISHED)) return;
+        var login = session.getChannel().attr(LOGIN);
+        boolean local = !CONFIG.server.verifyUsers && !session.isTransferring() && localBoundary(session) && !encrypted(session)
+            && login.compareAndSet(Login.LOCAL_HELLO, Login.LOCAL_FINISHED);
+        if (!local && !advance(session, Login.KEY, Login.FINISHED)) return;
         var pipeline = session.getChannel().pipeline();
         var manager = pipeline.context(session);
         var profile = session.getProfileCache().getProfile();
-        if (profile == null || profile.getId() == null || !encrypted(session) || manager == null) {
+        if (manager == null || !local && (profile == null || profile.getId() == null || !encrypted(session))) {
             deny(session);
             return;
         }
         pipeline.addBefore(manager.name(), GATE, new ChannelInboundHandlerAdapter() {
             @Override public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-                if (authorized(session) != null && !CONFIG.debug.packetLog.enabled) {
+                if (!CONFIG.debug.packetLog.enabled && (authorized(session) != null || trustedLocal(session))) {
                     String text = switch (msg) {
                         case ServerboundChatCommandPacket plain -> plain.getCommand();
                         case ServerboundChatCommandSignedPacket signed -> signed.getCommand();
@@ -95,18 +104,48 @@ final class ControllerAuthentication {
                 super.channelRead(ctx, msg);
             }
         });
-        session.getChannel().attr(VERIFIED).set(profile.getId());
+        if (!local) session.getChannel().attr(VERIFIED).set(profile.getId());
     }
 
     static UUID authorized(ServerSession session) {
-        if (session == null || !CONFIG.server.verifyUsers || session.isTransferring() || session.isSpectator()
-            || !session.isLoggedIn() || !session.isConfigured() || Proxy.getInstance().getCurrentPlayer().get() != session
-            || session.getChannel() == null || !session.getChannel().isActive() || !encrypted(session)
-            || session.getPacketProtocol().getInboundState() != ProtocolState.GAME
-            || session.getPacketProtocol().getOutboundState() != ProtocolState.GAME) return null;
+        if (!CONFIG.server.verifyUsers || !currentGameController(session) || !encrypted(session)) return null;
         UUID verified = session.getChannel().attr(VERIFIED).get();
         var profile = session.getProfileCache().getProfile();
         return verified != null && profile != null && verified.equals(profile.getId()) ? verified : null;
+    }
+
+    static boolean trustedLocal(ServerSession session) {
+        return !CONFIG.server.verifyUsers && currentGameController(session) && localBoundary(session) && !encrypted(session)
+            && session.getChannel().attr(LOGIN).get() == Login.LOCAL_FINISHED
+            && session.getChannel().pipeline().get(GATE) != null;
+    }
+
+    private static boolean currentGameController(ServerSession session) {
+        return session != null && !session.isTransferring() && !session.isSpectator() && session.isLoggedIn() && session.isConfigured()
+            && Proxy.getInstance().getCurrentPlayer().get() == session && session.getChannel() != null && session.getChannel().isActive()
+            && session.getPacketProtocol().getInboundState() == ProtocolState.GAME
+            && session.getPacketProtocol().getOutboundState() == ProtocolState.GAME;
+    }
+
+    private static boolean localBoundary(ServerSession session) {
+        var server = Proxy.getInstance().getServer();
+        var channel = session.getChannel();
+        return server != null && channel != null
+            && loopbackOnly(CONFIG.server.bind.address, server.getHost(), channel.localAddress(), channel.remoteAddress());
+    }
+
+    static boolean loopbackOnly(String configured, String bound, java.net.SocketAddress localAddress, java.net.SocketAddress remoteAddress) {
+        return loopbackLiteral(configured) && loopbackLiteral(bound)
+            && localAddress instanceof InetSocketAddress local && local.getAddress() != null && local.getAddress().isLoopbackAddress()
+            && remoteAddress instanceof InetSocketAddress remote && remote.getAddress() != null && remote.getAddress().isLoopbackAddress();
+    }
+
+    private static boolean loopbackLiteral(String address) {
+        try {
+            return InetAddress.ofLiteral(address).isLoopbackAddress();
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
     }
 
     private static boolean encrypted(ServerSession session) {

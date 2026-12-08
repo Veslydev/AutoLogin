@@ -1,84 +1,91 @@
 # AutoLogin
 
-AutoLogin is a headless ZenithProxy plugin for opt-in Minecraft server password authentication. It handles supported AuthMe dialogs and exact system messages, and can generate a unique password when an opted-in server presents a supported registration prompt.
+Log in once through ZenithProxy. AutoLogin can save the password for that account and server, then authenticate on reconnect without a Minecraft client attached.
 
-| Minecraft | ZenithProxy Java release | Plugin JAR |
-| --- | --- | --- |
-| 26.3.0 | 3.8.2 | `AutoLogin-0.1.0+26.3.0.jar` |
-| 1.21.11 | 3.4.7 | `AutoLogin-0.1.0+1.21.11.jar` |
-
-Use Java 25 and a filesystem that supports POSIX permissions. Match the JAR to your ZenithProxy runtime. The native Zenith release channel does not load plugin JARs. The experimental native build creates a separate Linux x86-64 executable with AutoLogin bundled into the matching Zenith core. The standalone editor still uses the JVM JAR. See [TESTING.md](TESTING.md) for the tested images and build inputs.
-
-## Setup
-
-1. Stop the Zenith JVM, put one matching JAR in its `plugins/` directory, and restart it. Confirm Zenith logs `Loading Plugin: autologin`.
-2. Use the **local Zenith terminal**. `autologin status` displays the upstream login UUID and requested `host:port` while connected. The account key comes from Zenith's original upstream login profile. A controller, spectator, or a UUID sent back by the server does not change that key.
-3. Add and opt in a profile. The following values are placeholders:
-
-   ```text
-   autologin server add 00000000-0000-0000-0000-000000000000 minecraft.example.invalid:25565
-   autologin server preset 00000000-0000-0000-0000-000000000000 minecraft.example.invalid:25565 authme-en
-   autologin server dialogs 00000000-0000-0000-0000-000000000000 minecraft.example.invalid:25565 true
-   autologin server login 00000000-0000-0000-0000-000000000000 minecraft.example.invalid:25565 true
-   autologin enable
-   ```
-
-4. Use controller AutoSave below, or run the local editor as the user that runs Zenith. It asks for the password and optional email with echo off:
-
-   ```sh
-   java -jar plugins/AutoLogin-0.1.0+26.3.0.jar put 00000000-0000-0000-0000-000000000000 minecraft.example.invalid:25565
-   ```
-
-The editor also supports `password` or `email` to change one field (leave it empty to clear it), and `clear-active`, `clear-draft`, or `clear-pending` to remove those slots. It requires a local TTY for secret entry. Give profile identifiers as arguments; enter secrets only at the hidden prompts. Use the **primary** endpoint in the editor and in explicit terminal authorizations, even when connected through an alias.
-
-## Save an ordinary Minecraft login or registration
-
-Enable Zenith's downstream `server.verifyUsers` and connect as the controller using the Minecraft account you own. Check `autologin status` in the **local Zenith terminal**. Use the UUID shown under `Verified GAME controller`, not the name or UUID displayed by the upstream server. The opt-in persists per upstream account and primary endpoint:
-
-```text
-autologin server controller-autosave <upstream-account> <host:port> <verified-controller-uuid>
+```mermaid
+flowchart TD
+    P[Known server prompts for authentication] --> M[Manual login or register]
+    M --> E{Authorized controller or opted-in local terminal?}
+    E -- No --> N[No save]
+    E -- Yes --> S{Server confirms success?}
+    S -- No --> N
+    S -- Yes --> V[Encrypted vault for this account and server]
+    V --> R[Automatic login on the next matching reconnect]
 ```
 
-The equivalent JSON setting is `"autosaveController": "<verified-controller-uuid>"`. Use `off` in the terminal or remove the field to revoke it. Authorize only your own controller UUID. This setting grants consent to stage your submissions for both login and registration on that exact destination. It does not turn on headless automatic registration; leave `register` off if you want to choose your own password. Set `login` to `true` to use the credential on a later headless reconnect. AutoLogin waits for manual input if the authorized controller is already present when the prompt is handled.
+## Quick start
 
-Use Minecraft's own `/login`, `/register`, the aliases configured in AutoLogin, or a supported AuthMe GAME dialog after the server prompts. There is no per-login arming step. The packet must come from the current, verified, encrypted, non-spectator GAME connection. AutoLogin matches the expected command and field layout, stages only that submission, and saves it after the matching exact success message. Failure, expiration, a changed profile or controller, and disconnect before verification leave the active credential unchanged. Normal chat and unsupported dialog submissions are not captured. Server-initiated downstream transfers, offline downstream logins and destination aliases do not grant AutoSave authority.
+1. Run Java 25 on a POSIX filesystem. Put the matching JAR in Zenith's `plugins/` folder and restart: **26.3.0** for Zenith **3.8.2**, or **1.21.11** for Zenith **3.4.7**. The optional Linux native executable bundles the plugin; it does not load JARs dynamically.
+2. Connect to your server and run `autologin status` in the **local Zenith terminal**. Copy the original upstream UUID or the displayed `offline:Name` and the exact `host:port`.
+3. Use the terminal commands below, substituting those values. Or edit [config.example.json](config.example.json) and install it as `plugins/autologin/config.json` (mode `0600`, directory mode `0700`), then run `autologin config reload`.
 
-AutoLogin refuses controller AutoSave while Zenith packet logging is enabled. When disabled, eligible submissions go directly to the upstream protocol path without passing through Zenith's downstream command dispatcher or packet logger. The destination server receives the actual password; offline-mode Minecraft can expose it in plaintext and the server may log it. Use this only for your own account on a trusted destination with a dedicated password. The local editor and draft flow are still available if you do not opt in.
+```text
+autologin server add <account> <host:port>
+autologin server preset <account> <host:port> authme-en
+autologin server dialogs <account> <host:port> true
+autologin server login <account> <host:port> true
+autologin enable
+```
 
-## Registration and manual save
+4. Choose **one** AutoSave mode below. Wait for the server prompt, then log in or register once. Keep `register` off if you want to choose the password yourself; that switch controls automatic registration.
 
-- Set `server register <account> <host:port> true` to opt in to registration. AutoLogin generates a password for a presented password-registration form if the profile has no active password or pending registration. It seals the generated credential as **pending** before sending it. An exact configured registration-success message promotes it. Finishing CONFIGURATION, joining the world, timing out, or disconnecting does not prove registration. If the server reports registration success and then asks for a login, AutoLogin may use the promoted password once.
-- For explicit local submission, enable `server autosave <account> <host:port> true` and opt in to the corresponding login or registration action. Prepare a candidate with the hidden `draft` editor operation. `autologin status` shows the active prompt, account, primary endpoint, and the exact command, for example `autologin submit draft login <account> <host:port>`. Use it during the 30-second prompt. It authorizes one submission of the current draft for that action, profile, and connection. A draft edit, prompt replacement, reconfiguration, or disconnect invalidates that authorization. An encrypted draft holds automatic dispatch until it is consumed or cleared.
-- AutoLogin consumes the draft when preparing dispatch and stages the candidate in memory. A matching success message can update the active slot. Failure, timeout, or disconnect leaves the old active credential intact. If dispatch is canceled after draft consumption, enter a new draft before trying again.
-- If a generated registration remains pending and the server later shows a login prompt, use `autologin submit pending login <account> <host:port>` to authorize one check. This requires login and autosave opt-in. Only a matching login-success message activates the pending password. AutoLogin will not generate a replacement while the pending slot exists.
-- The local `autosave` switch controls the draft and pending workflows; it does not authorize any Minecraft controller. AutoLogin can notice competing command names or custom action IDs to cancel an attempt without collecting other controllers' arguments or dialog payloads.
-- An exact rejection prevents another automatic attempt with the same password on that profile for the life of the current Zenith process, including reconnects. Update the local credential, then wait for a fresh prompt on a new connection. There is no timed retry.
+## Who can save?
 
-## Prompts and profiles
+```mermaid
+flowchart LR
+    C[Active Minecraft controller] --> A{Verified UUID or trusted loopback mode?}
+    A -- Granted for this profile --> V[May save after success]
+    A -- Otherwise --> N[No save]
+    O[Other controller or spectator] --> N
+```
 
-`authme-en` and `authme-tr` use exact English and Turkish literals from AuthMe source. The `openlogin-en`, `librelogin-en`, `limboauth-en` and `nlogin-en` presets use the English literals from the versions in [SOURCES.md](SOURCES.md). Use them only on known servers with those messages, commands, and the password/confirmation layout. For nLogin 2.0.25, finish its setup and configure its chat flow (`ui.show-dialogs: NONE`); AutoLogin does not handle nLogin dialogs. Use `none` and per-server triggers for customized messages. Trigger signals are `login-prompt`, `register-prompt`, `login-success`, `register-success`, and `failure`; matching is case- and whitespace-sensitive. AutoLogin uses non-overlay system chat and ignores player chat, disguised chat, titles and action bars. The nLogin preset can recognize its two exact prompt lines when they carry a fixed `/login ` or `/register ` suggestion. AutoLogin never runs that suggestion, and rejects arbitrary click actions. Use server messages that players cannot echo as system text.
+| Input | Eligible to save? |
+| --- | --- |
+| Verified active controller with its UUID authorized | Yes, on the profile's exact destination |
+| Explicitly opted-in trusted local/offline controller | Yes, on the exact destination with a loopback-only Zenith listener |
+| Opted-in local Zenith terminal `say` | Yes, for the expected auth command |
+| Other controller, spectator, Discord, or ordinary chat | No |
+| Unknown, untrusted, or aliased destination | No |
 
-Chat commands use `loginCommand`, `registerCommand`, and `registerLayout`. Layouts are `PASSWORD`, `PASSWORD_CONFIRM`, `PASSWORD_EMAIL`, `EMAIL_PASSWORD`, `EMAIL`, and `EMAIL_CONFIRM`. The shipped prompt literals require `login`, `register`, and the advertised password/confirmation registration layout. Use an exact custom prompt for other aliases or layouts. Command aliases do not change the dialog action allowlist or argument order.
+### Verified controller
 
-For servers with variable prompt text, opt in by adding an entry under `partialPrompts` or using `autologin trigger contains-add <account> <host:port> <login-prompt|register-prompt> <words>`. For example, a Russian login prompt may contain `введите пароль`, or a Turkish prompt `parolanızı girin`. A partial rule matches a literal whole word or phrase in a bounded, non-overlay system message. It does not use regex, read commands from messages, or match player chat. Different-action matches are ignored. Exact rules take precedence and are the default; outcomes always require exact text. Only use partial phrases distinctive to the trusted server's authentication prompts.
+Keep Zenith `server.verifyUsers: true`. Authorize the UUID shown under **Verified GAME controller** in `autologin status`. Add to the profile:
 
-With `authmeDialogs` enabled, AutoLogin reads inline AuthMe CONFIGURATION and GAME forms. It checks the phase, exact action or template, and text field keys before submitting. GAME form buttons submit the known `login`/`register` command to the verified flow. Zenith's client CONFIGURATION codec discards the unhandled show-dialog packet before downstream forwarding; moreover, the downstream controller cannot be active in GAME during the initial upstream configuration. Headless CONFIGURATION auth still works with stored credentials, but controller AutoSave does not read CONFIGURATION form submissions. Use a direct Minecraft client or the local editor for that fallback. If the schema calls for email, configure one you control. AutoLogin treats a presented email field as required because the form may not distinguish optional from mandatory. For email-only registration, AuthMe may send the password to the configured address. Enter it locally after receiving it. AutoLogin has no mailbox or verification, recovery, CAPTCHA, or 2FA support. Registry-backed and unrecognized dialogs require manual handling.
+```json
+{"autosaveController":"26ebabd9-afb6-4d59-8757-d8202e42c906"}
+```
 
-`autologin help` shows the terminal command tree. `accounts`, `list`, `server show`, `alias list`, and `trigger list` show configuration data without vault contents. `alias add` grants credential use to another exact destination for one account; aliases are empty by default. Different ports and subdomains have separate profiles unless you explicitly alias them. `server delay` accepts 0–3000 ms (default 300). `config validate` checks the local file; `config reload` replaces the running configuration and cancels current prompt work. `disable` also takes effect in memory if saving the setting fails. `server remove` removes the opt-in; clear the vault slots with the editor if the credential should also be removed.
+Terminal equivalent: `autologin server controller-autosave <account> <host:port> <verified-uuid>`. Replace the fixture UUID with your own. Type the normal Minecraft command or use a supported AuthMe GAME dialog.
 
-You can use [config.example.json](config.example.json) instead of the commands. Copy it to `plugins/autologin/config.json` with mode `0600`, leave the directory at `0700`, and reload. The sample has no active profile or secrets.
+### Trusted local/offline controller
 
-### Stable offline profiles
+An **upstream offline account** means Zenith uses an offline identity when it connects to the Minecraft server. **Downstream `server.verifyUsers: false`** means Zenith does not verify the identity of the Minecraft client connecting to Zenith; neither the claimed name, UUID, nor whitelist proves who it is.
 
-Zenith 3.4.7 generates a new UUID on each offline login. To keep a profile across reconnects, opt in to a separate account key such as `offline:ExactZenithName`. AutoLogin selects it only from the original session's locally authenticated offline identity, for the configured endpoint. Names are case-sensitive; a configuration cannot contain two offline spellings that differ only by case. Online authentication still uses its original UUID. If an offline key and a UUID key both match the same session, automation pauses until you remove the duplicate opt-in.
+For your own offline controller on the same trusted machine, bind Zenith's downstream listener to `127.0.0.1` or `::1` and connect over loopback. This mode requires an offline upstream account and the explicit profile setting below; it works with the whitelist off. Do not expose that listener through a public forwarder or use it on a shared machine where other local users can connect. AutoLogin checks the actual bind and socket addresses. It does not change Zenith's settings or treat this controller as verified.
 
-For an existing UUID credential, add the destination offline profile, then run `autologin offline migrate offline:ExactZenithName <host:port>` while the original offline session is connected to that primary endpoint. The terminal command moves only an active credential from that live UUID; it refuses pending/draft sources and occupied destinations. Remove the old UUID profile after the move. If the old random UUID session has already ended, enter the credential locally under the new key instead. Zenith 3.8.2 also supports setting a stable `offlineUUID` in its own configuration.
+```json
+{"trustedLocalAutosave":true}
+```
 
-AutoLogin reads the original vault format and writes the namespaced format on its next vault update. Older builds cannot read the updated format.
+Terminal equivalent: `autologin server trusted-local-autosave <account> <host:port> true`.
 
-## Security and compatibility
+### Local Zenith terminal
 
-- AutoLogin stores fields in `plugins/autologin/vault.bin` using AES-256-GCM with a fresh random nonce on every write. `vault.key` and the vault use mode `0600`. File locks serialize editor and plugin writes, and replacements use atomic rename. Keep the key and vault private under the Zenith OS account. Encryption with a same-host key does not protect against root, another process under that OS account, or theft of both files.
-- The configured server receives the credential. Offline-mode Minecraft can send it in plaintext over the network; hostname matching does not authenticate an offline server or pin its IP. Use a unique password and a trusted server and network route. Explicit aliases share the same credential across those destinations.
-- The plugin refuses auth while Zenith packet logging is enabled. It uses upstream protocol packets and Zenith's signer for signable GAME commands, without passing credential packets through chat relay or outbound debug hooks. It suppresses direct echoes in the observed chat/title channels and disconnect reasons. A server or other local software with plaintext access can record or transform that data; AutoLogin cannot enforce their logging behavior. Keep packet capture, packet-body debugging, and other capture plugins off during authentication.
-- Proxy versions, limbo transitions, TOTP, and customized channels can change what the client receives. See [TESTING.md](TESTING.md) for the exact combinations exercised at runtime, including where Zenith translated an older backend protocol.
+Set `interactiveTerminal.alwaysOnCompletions: false` in Zenith and restart. Add to the AutoLogin profile:
+
+```json
+{"terminalAutosave":true}
+```
+
+Terminal equivalent: `autologin server terminal-autosave <account> <host:port> true`. At a server auth prompt, use `say /login <password>` or `say /register <password> <confirm>`. The built-in `m` and `sendMessage` aliases also work. AutoLogin redacts its output and marks the input sensitive so Zenith does not relay it to Discord. The stock terminal keeps a session history in memory; do not use terminal completion on a credential line. The typed text can still be visible on-screen or recorded by an external console. The hidden local editor is safer.
+
+## Prompts and limits
+
+- Exact system-chat prompts and success messages are the default. For an alternate server command, set `loginCommand` and `registerCommand` (for example `l` and `reg`) and add matching custom prompts. `trigger contains-add` or `partialPrompts` opt in to bounded whole-word or phrase matching for prompts only, such as `введите пароль` or `parolanızı girin`. Success and failure still use exact text.
+- **Manual CONFIGURATION controller capture is unsupported.** Both pinned Zenith cores drop AuthMe's upstream show-dialog packet before downstream forwarding in this phase. Supported AuthMe **GAME** dialogs work; stored credentials still work for headless CONFIGURATION auth.
+- No AutoSave on failure, expiry, disconnect before success, controller change, or reconfiguration. AutoSave refuses while Zenith packet logging is enabled. To change a saved password manually, disable automatic login for that profile first so the existing credential is not sent before you can type.
+- Use `autologin help` for settings and commands. The hidden editor (`java -jar plugins/AutoLogin-0.1.0+26.3.0.jar put <account> <host:port>`) and explicit local `draft` workflow remain available. See [TESTING.md](TESTING.md) for exact server versions, commands, and artifact checksums, and [SOURCES.md](SOURCES.md) for source and packaging details.
+
+## Password safety
+
+The vault uses AES-256-GCM with atomic writes. The same-host key and vault use mode `0600`; someone who can read both files can recover the credentials. The destination receives the password and can log it. Offline-mode Minecraft can send it in plaintext over the network. Use a unique password and a trusted route. Keep packet dumps and console transcript recording off when entering credentials.
