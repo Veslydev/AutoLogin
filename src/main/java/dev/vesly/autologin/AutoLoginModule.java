@@ -6,6 +6,7 @@ import com.zenith.event.client.ClientDisconnectEvent;
 import com.zenith.module.api.Module;
 import com.zenith.network.client.ClientSession;
 import com.zenith.network.client.handler.outgoing.OutgoingChatCommandSignedHandler;
+import com.zenith.network.server.ServerSession;
 import com.zenith.network.codec.PacketHandlerCodec;
 import com.zenith.network.codec.PacketHandlerStateCodec;
 import io.netty.channel.ChannelFuture;
@@ -46,6 +47,26 @@ final class AutoLoginModule extends Module {
     AutoLoginModule(AuthEngine engine) { this.engine = engine; }
 
     @Override public boolean enabledSetting() { return true; }
+
+    @Override public PacketHandlerCodec registerServerPacketHandlerCodec() {
+        return ControllerAuthentication.codec(this::controllerCommand, this::showHeldGameDialog);
+    }
+
+    private boolean controllerCommand(ServerSession session, String text) {
+        var controller = ControllerAuthentication.authorized(session);
+        var connection = upstream;
+        return controller != null && connection != null && engine.controllerCommand(connection, controller,
+            () -> controller.equals(ControllerAuthentication.authorized(session)), text);
+    }
+
+    private void showHeldGameDialog(ServerSession session) {
+        var controller = ControllerAuthentication.authorized(session);
+        Upstream connection = upstream;
+        HeldGameDialog held = connection == null ? null : connection.heldGameDialog;
+        if (controller != null && held != null && engine.showHeldGameDialog(connection, controller, held.prompt)) {
+            session.send(held.packet);
+        }
+    }
 
     @Override public List<EventConsumer<?>> registerEvents() {
         return List.of(of(ClientDisconnectEvent.class, event -> {
@@ -103,7 +124,10 @@ final class AutoLoginModule extends Module {
         var connection = configured(session);
         if (connection != null) {
             var holder = packet.getDialog();
-            engine.dialog(connection, GAME, holder.isCustom() ? Dialogs.parse(GAME, holder.custom()) : null);
+            Prompt prompt = holder.isCustom() ? Dialogs.parse(GAME, holder.custom()) : null;
+            connection.heldGameDialog = prompt == null || ControllerAuthentication.authorized(Proxy.getInstance().getCurrentPlayer().get()) != null
+                ? null : new HeldGameDialog(prompt, packet);
+            engine.dialog(connection, GAME, prompt);
         }
         return packet;
     }
@@ -121,13 +145,19 @@ final class AutoLoginModule extends Module {
 
     private <P extends Packet> P clear(P packet, ClientSession session, Rules.Phase phase) {
         var connection = configured(session);
-        if (connection != null) engine.clear(connection, phase);
+        if (connection != null) {
+            connection.heldGameDialog = null;
+            engine.clear(connection, phase);
+        }
         return packet;
     }
 
     private <P extends Packet> P advance(P packet, ClientSession session, Rules.Phase phase) {
         var connection = configured(session);
-        if (connection != null) engine.advance(connection, phase);
+        if (connection != null) {
+            connection.heldGameDialog = null;
+            engine.advance(connection, phase);
+        }
         return packet;
     }
 
@@ -222,10 +252,13 @@ final class AutoLoginModule extends Module {
         if (upstream == previous) upstream = null;
     }
 
+    private record HeldGameDialog(Prompt prompt, ClientboundShowDialogGamePacket packet) {}
+
     private final class Upstream implements AuthEngine.Connection {
         private final ClientSession session;
         private final LocalIdentity identity;
         private volatile boolean closing;
+        private volatile HeldGameDialog heldGameDialog;
 
         Upstream(ClientSession session, LocalIdentity identity) {
             this.session = session;
@@ -234,6 +267,10 @@ final class AutoLoginModule extends Module {
 
         @Override public ProfileKey target() { return identity.original(); }
         @Override public ProfileKey offlineTarget() { return identity.offline(); }
+
+        @Override public boolean hasController(java.util.UUID uuid) {
+            return uuid.equals(ControllerAuthentication.authorized(Proxy.getInstance().getCurrentPlayer().get()));
+        }
 
         @Override public boolean current() {
             return !closing && upstream == this && active(session);

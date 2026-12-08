@@ -14,7 +14,8 @@
       "registerCommand": "register",
       "registerLayout": "PASSWORD_CONFIRM",
       "aliases": [],
-      "triggers": []
+      "triggers": [],
+      "partialPrompts": []
     }
   ]
 }

@@ -18,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Consumer;
 
 import static dev.vesly.autologin.Rules.*;
@@ -29,9 +30,30 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
 
     record Profile(boolean login, boolean register, boolean autosave, boolean authmeDialogs, int delayMs,
                    Preset preset, String loginCommand, String registerCommand, Layout registerLayout,
-                   List<ProfileKey.Endpoint> aliases, Map<String, Signal> triggers) {
+                   List<ProfileKey.Endpoint> aliases, Map<String, Signal> triggers, UUID autosaveController,
+                   List<Trigger> partialPrompts) {
+        Profile(boolean login, boolean register, boolean autosave, boolean authmeDialogs, int delayMs,
+                Preset preset, String loginCommand, String registerCommand, Layout registerLayout,
+                List<ProfileKey.Endpoint> aliases, Map<String, Signal> triggers) {
+            this(login, register, autosave, authmeDialogs, delayMs, preset, loginCommand, registerCommand, registerLayout,
+                aliases, triggers, null, List.of());
+        }
         boolean allows(Action action) { return action == Action.LOGIN ? login : register; }
         String command(Action action) { return action == Action.LOGIN ? loginCommand : registerCommand; }
+
+        Signal signal(String text, boolean exactOnly) {
+            var exact = triggers.get(text);
+            if (exact != null || exactOnly || partialPrompts.isEmpty() || text.length() > 256
+                || text.startsWith("<") || text.startsWith("/") || text.codePoints().anyMatch(Rules::unsafeText)) return exact;
+            var folded = text.toLowerCase(java.util.Locale.ROOT);
+            Signal match = null;
+            for (Trigger candidate : partialPrompts) {
+                if (!Rules.containsWords(folded, candidate.text())) continue;
+                if (match != null && match != candidate.signal()) return null;
+                match = candidate.signal();
+            }
+            return match;
+        }
     }
 
     ProfileKey resolve(ProfileKey target) {
@@ -51,7 +73,8 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
         private static final int LIMIT = 256 * 1024;
         private static final Set<String> ROOT_FIELDS = Set.of("enabled", "profiles");
         private static final Set<String> PROFILE_FIELDS = Set.of("account", "server", "login", "register", "autosave",
-            "authmeDialogs", "delayMs", "preset", "loginCommand", "registerCommand", "registerLayout", "aliases", "triggers");
+            "authmeDialogs", "delayMs", "preset", "loginCommand", "registerCommand", "registerLayout", "aliases", "triggers",
+            "autosaveController", "partialPrompts");
         private final PrivateFiles files;
 
         File(PrivateFiles files) { this.files = files; }
@@ -142,6 +165,16 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
                         string(triggerObject, "text", ""));
                     if (triggers.putIfAbsent(trigger.text(), trigger.signal()) != null) throw invalid();
                 }
+                var partial = new ArrayList<Trigger>();
+                for (var valueOfPrompt : array(entry, "partialPrompts", 16)) {
+                    JsonObject rule = object(valueOfPrompt);
+                    fields(rule, Set.of("signal", "text"));
+                    var signal = option(Signal.class, string(rule, "signal", ""));
+                    var text = string(rule, "text", "").toLowerCase(java.util.Locale.ROOT);
+                    if ((signal != Signal.LOGIN_PROMPT && signal != Signal.REGISTER_PROMPT) || text.isEmpty() || text.length() > 96
+                        || !Rules.word(text.codePointAt(0)) || !Rules.word(text.codePointBefore(text.length()))) throw invalid();
+                    partial.add(new Trigger(signal, text));
+                }
                 List<ProfileKey.Endpoint> endpoints = new ArrayList<>();
                 for (var alias : array(entry, "aliases", 32)) {
                     var endpoint = ProfileKey.Endpoint.parse(string(alias));
@@ -152,7 +185,8 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
                 Profile profile = new Profile(bool(entry, "login"), bool(entry, "register"), bool(entry, "autosave"),
                     bool(entry, "authmeDialogs"), delay(entry), preset,
                     commandName(string(entry, "loginCommand", "login")), commandName(string(entry, "registerCommand", "register")),
-                    option(Layout.class, string(entry, "registerLayout", "PASSWORD_CONFIRM")), List.copyOf(endpoints), Map.copyOf(triggers));
+                    option(Layout.class, string(entry, "registerLayout", "PASSWORD_CONFIRM")), List.copyOf(endpoints), Map.copyOf(triggers),
+                    entry.has("autosaveController") ? ProfileKey.account(string(entry, "autosaveController", "")) : null, List.copyOf(partial));
                 if (profile.loginCommand().equals(profile.registerCommand()) || profiles.putIfAbsent(key, profile) != null) throw invalid();
             }
             if (aliases.keySet().stream().anyMatch(profiles::containsKey)) throw invalid();

@@ -35,11 +35,14 @@ final class AutoLoginCommand extends Command {
         "server <login|register|autosave|dialogs> <account> <host:port> <true|false>",
         "server delay <account> <host:port> <0-3000>",
         "server <preset|layout|login-command|register-command> <account> <host:port> <value>",
+        "server controller-autosave <account> <host:port> <verified UUID|off>",
         "alias list <account> <host:port> [page]",
         "alias <add|remove> <account> <host:port> <alias:port>",
         "trigger list <account> <host:port> [page]",
         "trigger add <account> <host:port> <signal> <exact text>",
         "trigger remove <account> <host:port> <exact text>",
+        "trigger contains-add <account> <host:port> <login-prompt|register-prompt> <words>",
+        "trigger contains-remove <account> <host:port> <words>",
         "submit <draft|pending> <login|register> <account> <host:port>",
         "offline migrate <offline:Name> <host:port>");
 
@@ -100,13 +103,21 @@ final class AutoLoginCommand extends Command {
                 + "; AuthMe dialogs: " + profile.authmeDialogs(),
             "Delay: " + profile.delayMs() + " ms; preset: " + profile.preset() + "; layout: " + profile.registerLayout(),
             "Commands: " + profile.loginCommand() + ", " + profile.registerCommand(),
-            "Aliases: " + profile.aliases().size() + "; effective triggers: " + profile.triggers().size()))))));
+            "Controller autosave: " + (profile.autosaveController() == null ? "off" : profile.autosaveController()),
+            "Aliases: " + profile.aliases().size() + "; exact triggers: " + profile.triggers().size()
+                + "; partial prompts: " + profile.partialPrompts().size()))))));
         for (var toggle : Map.of("login", "login", "register", "register", "autosave", "autosave", "dialogs", "authmeDialogs").entrySet()) {
             node.then(branch(toggle.getKey()).then(profileArgs(endpoint("server").then(arg("value", bool())
                 .executes(ctx -> editProfile(ctx, profile -> profile.addProperty(toggle.getValue(), getBool(ctx, "value"))))))));
         }
         node.then(branch("delay").then(profileArgs(endpoint("server").then(arg("value", integer(0, Settings.MAX_DELAY_MS))
             .executes(ctx -> editProfile(ctx, profile -> profile.addProperty("delayMs", getInteger(ctx, "value"))))))));
+        node.then(branch("controller-autosave").then(profileArgs(endpoint("server").then(arg("value", word())
+            .executes(ctx -> editProfile(ctx, profile -> {
+                String value = getString(ctx, "value");
+                if (value.equalsIgnoreCase("off")) profile.remove("autosaveController");
+                else profile.addProperty("autosaveController", ProfileKey.account(value).toString());
+            }))))));
         for (var setting : Map.of("preset", "preset", "layout", "registerLayout", "login-command", "loginCommand",
             "register-command", "registerCommand").entrySet()) {
             node.then(branch(setting.getKey()).then(profileArgs(endpoint("server").then(arg("value", word())
@@ -133,25 +144,38 @@ final class AutoLoginCommand extends Command {
     }
 
     private LiteralArgumentBuilder<com.zenith.command.api.CommandContext> triggers() {
-        var node = branch("trigger").then(branch("list").then(profileArgs(paged(endpoint("server"), ctx -> loadedProfile(ctx)
-            .triggers().entrySet().stream().sorted(Map.Entry.comparingByKey())
-            .map(entry -> entry.getValue() + ": " + entry.getKey()).toList()))));
-        node.then(branch("add").then(profileArgs(endpoint("server").then(arg("signal", word()).then(arg("text", greedyString())
+        var node = branch("trigger").then(branch("list").then(profileArgs(paged(endpoint("server"), ctx -> {
+            var profile = loadedProfile(ctx);
+            return java.util.stream.Stream.concat(
+                profile.triggers().entrySet().stream().sorted(Map.Entry.comparingByKey()).map(entry -> entry.getValue() + ": " + entry.getKey()),
+                profile.partialPrompts().stream().map(entry -> "CONTAINS " + entry.signal() + ": " + entry.text())).toList();
+        }))));
+        node.then(addTrigger("add", "triggers"));
+        node.then(removeTrigger("remove", "triggers"));
+        node.then(addTrigger("contains-add", "partialPrompts"));
+        node.then(removeTrigger("contains-remove", "partialPrompts"));
+        return node;
+    }
+
+    private LiteralArgumentBuilder<com.zenith.command.api.CommandContext> addTrigger(String name, String field) {
+        return branch(name).then(profileArgs(endpoint("server").then(arg("signal", word()).then(arg("text", greedyString())
             .executes(ctx -> editProfile(ctx, profile -> {
                 var trigger = new JsonObject();
                 trigger.addProperty("signal", option(Signal.class, getString(ctx, "signal")).name());
                 trigger.addProperty("text", getString(ctx, "text"));
-                editableArray(profile, "triggers").add(trigger);
-            })))))));
-        node.then(branch("remove").then(profileArgs(endpoint("server").then(arg("text", greedyString())
+                editableArray(profile, field).add(trigger);
+            }))))));
+    }
+
+    private LiteralArgumentBuilder<com.zenith.command.api.CommandContext> removeTrigger(String name, String field) {
+        return branch(name).then(profileArgs(endpoint("server").then(arg("text", greedyString())
             .executes(ctx -> editProfile(ctx, profile -> {
                 String text = getString(ctx, "text");
-                var array = editableArray(profile, "triggers");
+                var array = editableArray(profile, field);
                 if (!array.asList().removeIf(value -> Settings.File.string(value.getAsJsonObject(), "text", "").equals(text))) {
                     throw new IllegalArgumentException();
                 }
-            }))))));
-        return node;
+            })))));
     }
 
     private static ArgumentBuilder<com.zenith.command.api.CommandContext, ?> profileArgs(
@@ -183,6 +207,10 @@ final class AutoLoginCommand extends Command {
             + "; session: " + engine.status() + "\nLast submission phase: " + (phase == null ? "none" : phase)
             + "\nUpstream: " + (identity == null ? "none" : identity.original());
         if (identity != null && identity.offline() != null) text += "\nLocal offline identity: " + identity.offline();
+        var player = com.zenith.Proxy.getInstance().getCurrentPlayer().get();
+        var controller = ControllerAuthentication.authorized(player);
+        text += "\nVerified GAME controller: " + (controller == null ? "none" : controller);
+        if (controller == null && player != null) text += " (" + ControllerAuthentication.status(player) + ")";
         var expected = engine.expected();
         if (expected != null) {
             text += "\nExpected: " + expected.action() + " in " + expected.phase() + " for " + expected.key();
