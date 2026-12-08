@@ -89,3 +89,35 @@ Terminal equivalent: `autologin server terminal-autosave <account> <host:port> t
 ## Password safety
 
 The vault uses AES-256-GCM with atomic writes. The same-host key and vault use mode `0600`; someone who can read both files can recover the credentials. The destination receives the password and can log it. Offline-mode Minecraft can send it in plaintext over the network. Use a unique password and a trusted route. Keep packet dumps and console transcript recording off when entering credentials.
+
+## Release
+
+Branch pushes and pull requests run CI and never publish a release. For a new release, open a PR with the version bump:
+
+```sh
+version=1.2.3  # Use 1.2.3-rc.1 for a prerelease.
+sed -i "s/^plugin_version=.*/plugin_version=$version/" gradle.properties
+git add gradle.properties
+git commit -m "Bump AutoLogin to $version"
+```
+
+After merging the bump, tag the `main` commit that contains it. The tag must match `plugin_version` exactly with a `v` prefix:
+
+```sh
+git switch main
+git pull --ff-only origin main
+version=$(sed -n 's/^plugin_version=//p' gradle.properties)
+git tag -a "v$version" -m "AutoLogin $version"
+git push origin "refs/tags/v$version"
+```
+
+`vX.Y.Z` creates a normal release; `vX.Y.Z-<prerelease>` creates a prerelease. Zenith reads the numeric version from the plugin descriptor; the JAR also records the full release version and source commit. The workflow verifies both JVM JARs and `SHA256SUMS` before publishing the draft. A matching published release needs no action. For a failed run, rerun **all jobs**; investigate any existing draft or conflicting assets before retrying.
+
+Verify a release in an empty directory:
+
+```sh
+gh release download "v$version" -R Veslydev/AutoLogin
+sha256sum -c --strict SHA256SUMS
+```
+
+Run `gh workflow run release.yml --ref main` to build and stage the package without publishing. Download `AutoLogin-release-package-<attempt>` from that run and check `SHA256SUMS` the same way. Native executables remain private CI artifacts pending redistribution review.
