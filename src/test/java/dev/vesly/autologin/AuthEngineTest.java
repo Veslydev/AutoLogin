@@ -360,6 +360,7 @@ class AuthEngineTest {
 
     @Test void sourcePresetsUseOnlyLiteralSystemPromptsAndTheDocumentedDefaultCommands() throws Exception {
         var loginText = Map.of(Preset.OPENLOGIN_EN, "Use the command /login <password>",
+            Preset.NLOGIN_EN, "Use the command /login <password>.",
             Preset.LIBRELOGIN_EN, "Please login using: /login <password> [2fa_code]",
             Preset.LIMBOAUTH_EN, "LimboAuth >> Please, login using /login <password>, you have 3 attempts.");
         setActive(EXISTING);

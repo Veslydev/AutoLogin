@@ -86,6 +86,9 @@ jobs:
           /usr/bin/time -v timeout --kill-after=20s 27m ./gradlew --no-daemon --max-workers=1 --console=plain \
             -Pmc="$MC" -PzenithRuntimeJar="$input/ZenithProxy.jar" -PgraalVmHome="$input/graal" \
             -PnativeBuilderHeapGiB="$heap" -PtestNative=true build 2>&1 | tee -a "$RUNNER_TEMP/native-report/build.log"
+          grep -F "PASS: Bundled Zenith native $MC loaded AutoLogin" "$RUNNER_TEMP/native-report/build.log"
+          grep -F 'PASS: terminal-authorized draft verified' "$RUNNER_TEMP/native-report/build.log"
+          grep -F 'PASS: standalone editor and proxy shared the encrypted offline vault' "$RUNNER_TEMP/native-report/build.log"
           sha256sum build/native/AutoLogin-* build/libs/AutoLogin-*.jar | tee "$RUNNER_TEMP/native-report/SHA256SUMS"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

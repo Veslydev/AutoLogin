@@ -111,7 +111,11 @@ final class AutoLoginModule extends Module {
     private ClientboundSystemChatPacket system(ClientboundSystemChatPacket packet, ClientSession session) {
         if (echo(session, packet.getContent())) return null;
         var connection = configured(session);
-        if (connection != null) engine.systemMessage(connection, RawMessages.trigger(packet));
+        if (connection != null) {
+            String text = RawMessages.trigger(packet);
+            if (text != null) engine.systemMessage(connection, text);
+            else engine.systemMessage(connection, RawMessages.nLoginPrompt(packet), true);
+        }
         return packet;
     }
 

@@ -5,9 +5,11 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 final class Rules {
+    static final String NLOGIN_LOGIN = "Use the command /login <password>.";
+    static final String NLOGIN_REGISTER = "Use the command /register <password> <password>.";
     enum Action { LOGIN, REGISTER }
     enum Phase { CONFIGURATION, GAME }
-    enum Preset { NONE, AUTHME_EN, AUTHME_TR, OPENLOGIN_EN, LIBRELOGIN_EN, LIMBOAUTH_EN }
+    enum Preset { NONE, AUTHME_EN, AUTHME_TR, OPENLOGIN_EN, LIBRELOGIN_EN, LIMBOAUTH_EN, NLOGIN_EN }
     enum Signal { LOGIN_PROMPT, REGISTER_PROMPT, LOGIN_SUCCESS, REGISTER_SUCCESS, FAILURE }
     enum Layout {
         PASSWORD("password"), PASSWORD_CONFIRM("password", "confirm"), PASSWORD_EMAIL("password", "email"),
@@ -71,6 +73,15 @@ final class Rules {
                 new Trigger(Signal.REGISTER_SUCCESS, "Registered!"),
                 new Trigger(Signal.FAILURE, "Wrong password!"),
                 new Trigger(Signal.FAILURE, "Passwords do not match!"));
+            case NLOGIN_EN -> List.of(
+                new Trigger(Signal.LOGIN_PROMPT, NLOGIN_LOGIN),
+                new Trigger(Signal.REGISTER_PROMPT, NLOGIN_REGISTER),
+                new Trigger(Signal.LOGIN_SUCCESS, "You have successfully logged."),
+                new Trigger(Signal.REGISTER_SUCCESS, "You have successfully registered."),
+                new Trigger(Signal.FAILURE, "Incorrect password. Please, try again."),
+                new Trigger(Signal.FAILURE, "You entered the incorrect password."),
+                new Trigger(Signal.FAILURE, "Passwords are not the same."),
+                new Trigger(Signal.FAILURE, "You must confirm your password."));
             case LIMBOAUTH_EN -> List.of(
                 new Trigger(Signal.LOGIN_PROMPT, "LimboAuth >> Please, login using /login <password>, you have 3 attempts."),
                 new Trigger(Signal.LOGIN_PROMPT, "LimboAuth >> Please, login using /login <password>, you have 2 attempts."),

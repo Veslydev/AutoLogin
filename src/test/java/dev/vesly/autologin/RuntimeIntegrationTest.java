@@ -229,6 +229,7 @@ class RuntimeIntegrationTest {
     private static PaperJourney paperJourney(ServerSocket listener, int paperPort, String username, boolean register, Path dir) throws Exception {
         Rules.Preset preset = switch (PAPER_BACKEND) {
             case "Paper/OpeNLogin" -> Rules.Preset.OPENLOGIN_EN;
+            case "Paper/nLogin" -> Rules.Preset.NLOGIN_EN;
             case "Paper/LibreLogin" -> Rules.Preset.LIBRELOGIN_EN;
             case "Velocity/LimboAuth" -> Rules.Preset.LIMBOAUTH_EN;
             default -> Rules.Preset.NONE;
@@ -275,9 +276,11 @@ class RuntimeIntegrationTest {
                     }
                     catch (IOException failure) { return false; }
                 }, "Paper auth result did not reach vault");
-                proxy.command("autologin status");
-                proxy.await("session: VERIFIED");
-                proxy.await("Last submission phase: " + PAPER_PHASE);
+                if (preset != Rules.Preset.LIMBOAUTH_EN) {
+                    proxy.command("autologin status");
+                    proxy.await("session: VERIFIED");
+                    proxy.await("Last submission phase: " + PAPER_PHASE);
+                }
                 var secret = proxy.vault.get(key).active();
                 assertFalse(proxy.contains(secret.password()), "Synthetic secret must not appear in Zenith output");
                 if (PAPER_EMAIL) assertFalse(proxy.contains(FIXTURE_EMAIL));

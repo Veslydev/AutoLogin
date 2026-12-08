@@ -182,9 +182,14 @@ final class AuthEngine {
     }
 
     synchronized void systemMessage(Connection connection, String text) {
+        systemMessage(connection, text, false);
+    }
+
+    synchronized void systemMessage(Connection connection, String text, boolean nLoginSuggestion) {
         ProfileKey key = configuredKey(connection);
         if (key == null || text == null) return;
         Settings.Profile profile = settings.profiles().get(key);
+        if (nLoginSuggestion && profile.preset() != Preset.NLOGIN_EN) return;
         Signal signal = profile.triggers().get(text);
         if (signal == null) return;
         Session state = state(connection);

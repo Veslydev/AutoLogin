@@ -111,9 +111,17 @@ tasks.test {
     providers.gradleProperty("paperEmail").orNull?.let { systemProperty("autologin.paperEmail", it) }
     providers.gradleProperty("paperEmailOnly").orNull?.let { systemProperty("autologin.paperEmailOnly", it) }
     providers.gradleProperty("backendProtocol").orNull?.let { systemProperty("autologin.backendProtocol", it) }
+    val suppliedNative = providers.gradleProperty("nativeTestBinary").orNull
+    check(suppliedNative == null || !providers.gradleProperty("testNative").isPresent) {
+        "Choose either a supplied nativeTestBinary or testNative to build one"
+    }
     if (providers.gradleProperty("testNative").isPresent) {
         dependsOn(nativeCompile)
         inputs.file(nativeBinary)
         systemProperty("autologin.nativeBinary", nativeBinary.get().asFile.absolutePath)
+    } else if (suppliedNative != null) {
+        val binary = file(suppliedNative)
+        inputs.file(binary)
+        systemProperty("autologin.nativeBinary", binary.absolutePath)
     }
 }
