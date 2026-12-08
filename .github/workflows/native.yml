@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  native-fixed-protocol:
+  native:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
@@ -84,7 +84,7 @@ jobs:
           printf 'Measured available memory: %s MiB; Native Image heap cap: %s GiB.\n' "$available" "$heap" | tee "$RUNNER_TEMP/native-report/build.log"
           input="$RUNNER_TEMP/native-inputs"
           /usr/bin/time -v timeout --kill-after=20s 27m ./gradlew --no-daemon --max-workers=1 --console=plain \
-            -Pmc="$MC" -PzenithRuntimeJar="$input/ZenithProxy.jar" -PgraalVmHome="$input/graal" -PnativeFixedProtocol=true \
+            -Pmc="$MC" -PzenithRuntimeJar="$input/ZenithProxy.jar" -PgraalVmHome="$input/graal" \
             -PnativeBuilderHeapGiB="$heap" -PtestNative=true build 2>&1 | tee -a "$RUNNER_TEMP/native-report/build.log"
           sha256sum build/native/AutoLogin-* build/libs/AutoLogin-*.jar | tee "$RUNNER_TEMP/native-report/SHA256SUMS"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -98,7 +98,7 @@ jobs:
           retention-days: 7
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: AutoLogin-native-${{ matrix.mc }}-linux-x64-fixed-protocol
+          name: AutoLogin-native-${{ matrix.mc }}-linux-x64
           path: build/native/AutoLogin-*
           if-no-files-found: error
           retention-days: 7
