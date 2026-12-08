@@ -22,9 +22,11 @@ import static dev.vesly.autologin.Rules.*;
 
 final class AuthEngine {
     static final int WINDOW_MS = 30_000;
+    static final int MAX_REAUTHS = 3;
+    static final int REAUTH_COOLDOWN_MS = 5_000;
     enum Manual { DRAFT, PENDING }
     enum Status { IDLE, EXPECTING, AWAITING_RESULT, LOCAL_INPUT_NEEDED, UNSUPPORTED_DIALOG, PACKET_LOGGING,
-        EXTERNAL_SUBMISSION, OUTCOME_UNKNOWN, REJECTED, VERIFIED, VAULT_UNAVAILABLE, LOCAL_INPUT_CHANGED }
+        EXTERNAL_SUBMISSION, OUTCOME_UNKNOWN, REJECTED, VERIFIED, LOGGED_OUT, VAULT_UNAVAILABLE, LOCAL_INPUT_CHANGED }
 
     interface Connection {
         ProfileKey target();
@@ -48,6 +50,10 @@ final class AuthEngine {
         Authorization authorization;
         CapturedSubmission capturedSubmission;
         Flight flight;
+        ProfileKey authenticated;
+        Long reauthDeadline;
+        long reauthCooldownUntil;
+        int reauths;
         boolean failed;
         boolean enteredGame;
         boolean dialogOpen;
@@ -92,6 +98,8 @@ final class AuthEngine {
         if (session != null) {
             session.clearTicket();
             session.flight = null;
+            session.authenticated = null;
+            session.reauthDeadline = null;
             session.status = Status.IDLE;
         }
     }
@@ -150,6 +158,8 @@ final class AuthEngine {
         state.dialogOpen = false;
         if (state.phase == Phase.GAME) {
             state.flight = null;
+            state.authenticated = null;
+            state.reauthDeadline = null;
             state.status = Status.IDLE;
         } else if (state.flight == null) {
             state.status = Status.IDLE;
@@ -199,6 +209,8 @@ final class AuthEngine {
         if (nLoginSuggestion && profile.preset() != Preset.NLOGIN_EN) return;
         Signal signal = profile.signal(text, nLoginSuggestion);
         if (signal == null) return;
+        if (signal.reauthSignal()
+            && (nLoginSuggestion || !connection.ready(Phase.GAME) || !key.server().equals(connection.target().server()))) return;
         Session state = state(connection);
         if (state == null) return;
         phase(state, Phase.GAME);
@@ -207,8 +219,29 @@ final class AuthEngine {
             case REGISTER_PROMPT -> offerChat(state, key, profile, Action.REGISTER, text);
             case LOGIN_SUCCESS -> success(state, Action.LOGIN);
             case REGISTER_SUCCESS -> success(state, Action.REGISTER);
+            case SESSION_RESTORED -> restoreSession(state, key);
+            case LOGOUT_SUCCESS -> logout(state, key);
             case FAILURE -> reject(state);
         }
+    }
+
+    private void restoreSession(Session state, ProfileKey key) {
+        if (state.failed || state.status != Status.IDLE || !state.attempted.isEmpty()) return;
+        // The server restored its session. No credential was sent or verified by AutoLogin.
+        state.attempted.add(Action.LOGIN);
+        state.authenticated = key;
+        state.status = Status.VERIFIED;
+    }
+
+    private void logout(Session state, ProfileKey key) {
+        if (state.failed || state.status != Status.VERIFIED || !key.equals(state.authenticated)
+            || state.ticket != null || state.flight != null) return;
+        if (state.reauths != 0 && !expired(state.reauthCooldownUntil)) return;
+        state.authenticated = null;
+        state.status = Status.LOGGED_OUT;
+        if (state.reauths >= MAX_REAUTHS) return;
+        state.reauths++;
+        state.reauthDeadline = deadline();
     }
 
     synchronized void disconnectedWithMessage(Connection connection, String text) {
@@ -231,9 +264,10 @@ final class AuthEngine {
     }
 
     private void offerChat(Session state, ProfileKey key, Settings.Profile profile, Action action, String text) {
+        if (action == Action.REGISTER && state.reauths != 0) return;
         if (!state.dialogOpen && (state.ticket == null || state.ticket.prompt.route() == Prompt.Route.CHAT)) {
             if (state.ticket != null && state.ticket.prompt.action() != action) state.clearTicket();
-            if (Rules.preset(profile.preset()).stream().anyMatch(trigger -> trigger.text().equals(text))) {
+            if (Rules.preset(profile.preset()).stream().anyMatch(trigger -> !trigger.signal().reauthSignal() && trigger.text().equals(text))) {
                 boolean matchingCommand = action == Action.LOGIN ? profile.loginCommand().equals("login")
                     : profile.registerCommand().equals("register") && profile.registerLayout() == Layout.PASSWORD_CONFIRM;
                 if (!matchingCommand) return;
@@ -246,11 +280,11 @@ final class AuthEngine {
         boolean manualFlow = prompt.phase() == Phase.GAME && key.server().equals(state.connection.target().server())
             && (profile.autosaveController() != null || profile.terminalAutosave()
                 || (profile.trustedLocalAutosave() && state.connection.offlineTarget() != null));
-        if (state.failed || (!profile.allows(prompt.action()) && !manualFlow) || state.attempted.contains(prompt.action())) return;
+        if (state.failed || (!profile.allows(prompt.action()) && !manualFlow) || !canAttempt(state, prompt)) return;
         if (state.ticket != null && state.ticket.prompt.equals(prompt)) return;
         // Only an explicit login prompt can follow an in-flight registration, and still needs verified registration.
         if (state.flight != null && (state.flight.ticket.prompt.action() != Action.REGISTER || prompt.action() != Action.LOGIN)) return;
-        var ticket = new Ticket(key, profile, prompt, deadline());
+        var ticket = new Ticket(key, profile, prompt, state.reauthDeadline == null ? deadline() : state.reauthDeadline);
         state.clearTicket();
         state.ticket = ticket;
         state.status = Status.EXPECTING;
@@ -445,6 +479,8 @@ final class AuthEngine {
             || (flight.submitterCurrent != null && !flight.submitterCurrent.getAsBoolean())) return false;
         Prompt prompt = ticket.prompt;
         state.attempted.add(prompt.action());
+        state.authenticated = null;
+        state.reauthDeadline = null;
         state.clearTicket();
         state.flight = flight;
         rememberEcho(state, prompt, flight.candidate);
@@ -477,9 +513,15 @@ final class AuthEngine {
 
     private boolean valid(Session state, Ticket ticket) {
         return session == state && state.ticket == ticket && state.flight == null && !state.failed
-            && !state.attempted.contains(ticket.prompt.action()) && !expired(ticket.deadline)
+            && canAttempt(state, ticket.prompt) && !expired(ticket.deadline)
             && state.connection.current() && state.connection.ready(ticket.prompt.phase())
             && ticket.key.equals(configuredKey(state.connection));
+    }
+
+    private boolean canAttempt(Session state, Prompt prompt) {
+        if (state.reauths == 0) return !state.attempted.contains(prompt.action());
+        return prompt.action() == Action.LOGIN && prompt.phase() == Phase.GAME
+            && state.reauthDeadline != null && !expired(state.reauthDeadline);
     }
 
     private ProfileKey configuredKey(Connection connection) { return settings.resolve(connection.target(), connection.offlineTarget()); }
@@ -514,6 +556,10 @@ final class AuthEngine {
                 return;
             }
         }
+        if (action == Action.LOGIN) {
+            state.authenticated = flight.ticket.key;
+            if (state.reauths != 0) state.reauthCooldownUntil = now.getAsLong() + TimeUnit.MILLISECONDS.toNanos(REAUTH_COOLDOWN_MS);
+        }
         state.status = Status.VERIFIED;
         if (state.ticket != null && state.ticket.prompt.action() == Action.LOGIN) queue(state, state.ticket, false);
     }
@@ -523,11 +569,18 @@ final class AuthEngine {
         Ticket expected = session.ticket;
         if (!matches(expected, phase, actionOrCommand, custom)) {
             expected = session.flight == null ? null : session.flight.ticket;
-            if (!matches(expected, phase, actionOrCommand, custom)) return;
+            if (!matches(expected, phase, actionOrCommand, custom)) {
+                if (custom || phase != Phase.GAME || session.reauthDeadline == null || expired(session.reauthDeadline)
+                    || !connection.ready(Phase.GAME)) return;
+                ProfileKey key = configuredKey(connection);
+                if (key == null || !settings.profiles().get(key).loginCommand().equals(actionOrCommand)) return;
+                expected = null;
+            }
         }
-        session.attempted.add(expected.prompt.action());
+        if (expected != null) session.attempted.add(expected.prompt.action());
         session.clearTicket();
         session.flight = null;
+        session.reauthDeadline = null;
         session.failed = true;
         session.status = Status.EXTERNAL_SUBMISSION;
     }

@@ -24,7 +24,7 @@ The full JVM tests booted the official Zenith release and loaded AutoLogin. The 
 
 ## Commands
 
-Download the [26.3.0 official Zenith release](https://github.com/rfresh2/ZenithProxy/releases/tag/3.8.2%2Bjava.26.3.0) as `ZenithProxy.jar` and the [1.21.11 release](https://github.com/rfresh2/ZenithProxy/releases/tag/3.4.7%2Bjava.1.21.11) as `ZenithProxy-1.21.11.jar`. See [ci.yml](.github/workflows/ci.yml) for their pinned SHA-256 values.
+Download the [26.3.0 official Zenith release](https://github.com/rfresh2/ZenithProxy/releases/tag/3.8.2%2Bjava.26.3.0) as `ZenithProxy.jar` and the [1.21.11 release](https://github.com/rfresh2/ZenithProxy/releases/tag/3.4.7%2Bjava.1.21.11) as `ZenithProxy-1.21.11.jar`. See [jvm.yml](.github/workflows/jvm.yml) for their pinned SHA-256 values.
 
 ```sh
 export JAVA_HOME=/tmp/opencode/pearlplus-temurin25
@@ -191,3 +191,17 @@ BUILD SUCCESSFUL
 ## Automated releases
 
 Run `bash .github/scripts/test-release.sh` to exercise tag syntax, annotated and lightweight tag resolution, main ancestry, JAR metadata and checksums, and simulated draft publishing for both release types. The mock verifies that reruns preserve existing assets. Validate workflow syntax with official actionlint **1.7.7** (Linux amd64 archive SHA-256 `023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757`). The `release.yml` dispatch on `main` runs the JVM matrix and stages a package without creating a tag or release.
+
+## Same-connection AuthMe logout (0.1.1)
+
+The English `LOGOUT_SUCCESS` literal is `Logged out successfully!`; the Turkish literal is `Basariyla cikis yaptin!`. The AuthMe 6.0.1-b2770 fixture JAR bundles both and the corresponding `session.valid_session` messages. The state-machine tests cover the bounded re-login window, duplicate and replayed messages, custom signals, the current GAME/account/endpoint gates, wrong-password suppression across reconnect, stale timers, and competing manual auth. A restored server session is covered synthetically; the test checks that the signal leaves the vault untouched and authorizes no submission before logout and a fresh prompt.
+
+For the real chat test, start disposable loopback Paper 26.3 build 273 and Paper 1.21.11 build 132 servers with AuthMe 6.0.1-b2770. Set `white-list=false` in these isolated fixtures. Use English, password confirmation, no session cache, and disable both prejoin and postjoin dialogs. `settings.registration.messageInterval: 2` reproduces the delayed prompt. Run this with `mc`, `runtime`, and `port` set for each fixture:
+
+```sh
+./gradlew --offline --no-daemon --max-workers=1 -Pmc="$mc" -PzenithRuntimeJar="$runtime" \
+  -PpaperPort="$port" -PpaperPhase=GAME '-PpaperBackend=Paper/AuthMe chat' \
+  -PterminalPaperPort="$port" -PterminalPaperChat=true build
+```
+
+The test registers a synthetic account, reconnects using its saved password, and issues two real `say /logout` commands on that same connection. It waits for a fresh server logout confirmation and `Successful login!` each time, then checks `VERIFIED`, the unchanged vault entry, and absence of the synthetic password from Zenith output. The companion terminal test covers authorized capture, wrong-password rejection, and headless reconnect.

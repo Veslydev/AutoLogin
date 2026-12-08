@@ -102,6 +102,198 @@ class AuthEngineTest {
         assertEquals(AuthEngine.Status.VERIFIED, engine.status());
     }
 
+    @Test void logoutArmsOnlyOneLoginPerCycleWithCooldownAndConnectionLimit() throws Exception {
+        verifyLogin();
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        for (int cycle = 1; cycle <= AuthEngine.MAX_REAUTHS; cycle++) {
+            signal(Signal.LOGOUT_SUCCESS);
+            assertEquals(AuthEngine.Status.LOGGED_OUT, engine.status());
+            signal(Signal.REGISTER_PROMPT);
+            assertNull(engine.expected());
+            signal(Signal.LOGIN_PROMPT);
+            signal(Signal.REGISTER_PROMPT);
+            signal(Signal.LOGOUT_SUCCESS);
+            signal(Signal.LOGIN_PROMPT);
+            assertEquals(AuthEngine.Status.EXPECTING, engine.status());
+            tick(300);
+            assertEquals(1 + cycle, active.sent.size());
+            assertTrue(("login " + EXISTING.password()).equals(active.sent.getLast().command()));
+            signal(Signal.LOGOUT_SUCCESS);
+            signal(Signal.LOGIN_PROMPT);
+            assertEquals(AuthEngine.Status.AWAITING_RESULT, engine.status());
+            signal(Signal.LOGIN_SUCCESS);
+            signal(Signal.LOGOUT_SUCCESS); // Replay after success, still within the cooldown.
+            signal(Signal.LOGIN_PROMPT);
+            assertEquals(AuthEngine.Status.VERIFIED, engine.status());
+            tick(AuthEngine.REAUTH_COOLDOWN_MS);
+            assertEquals(1 + cycle, active.sent.size());
+        }
+        signal(Signal.LOGOUT_SUCCESS);
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(AuthEngine.Status.LOGGED_OUT, engine.status());
+        assertEquals(1 + AuthEngine.MAX_REAUTHS, active.sent.size());
+        assertEquals(new Vault.Entry(EXISTING, null, null), vault.get(KEY));
+    }
+
+    @Test void logoutRequiresProofAndExactSystemTextAtTheCurrentGameDestination() throws Exception {
+        setActive(EXISTING);
+        signal(Signal.LOGIN_SUCCESS); // No matching flight.
+        signal(Signal.LOGOUT_SUCCESS);
+        assertEquals(AuthEngine.Status.IDLE, engine.status());
+        verifyLogin();
+        var logout = value(EN, Signal.LOGOUT_SUCCESS);
+        chat("<player> " + logout);
+        chat(logout + " ");
+        chat(RawMessages.trigger(new org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundSystemChatPacket(
+            net.kyori.adventure.text.Component.text(logout), true)));
+        active.phase = Phase.CONFIGURATION;
+        signal(Signal.LOGOUT_SUCCESS);
+        active.phase = Phase.GAME;
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        assertEquals(AuthEngine.Status.VERIFIED, engine.status());
+
+        FakeConnection old = active;
+        ProfileKey alias = KEY.at(ProfileKey.Endpoint.parse("alias.example.invalid:25565"));
+        engine.replace(settings(true, true, true, Layout.PASSWORD_CONFIRM, EN, Map.of(alias, KEY)));
+        active = new FakeConnection(alias);
+        verifyLogin();
+        signal(Signal.LOGOUT_SUCCESS);
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        assertEquals(AuthEngine.Status.VERIFIED, engine.status());
+        for (ProfileKey unknown : new ProfileKey[]{KEY.at(ProfileKey.Endpoint.parse("auth.example.invalid:25566")),
+            key(UUID.randomUUID(), KEY.server().toString())}) {
+            active = new FakeConnection(unknown);
+            engine.systemMessage(old, logout);
+            signal(Signal.SESSION_RESTORED);
+            signal(Signal.LOGOUT_SUCCESS);
+            signal(Signal.LOGIN_PROMPT);
+            tick(300);
+            assertTrue(active.sent.isEmpty());
+            assertNull(engine.expected());
+        }
+    }
+
+    @Test void exactRestoredSessionCanReauthWithoutTreatingItAsCredentialSuccess() throws Exception {
+        setActive(EXISTING);
+        putDraft();
+        signal(Signal.SESSION_RESTORED);
+        assertEquals(AuthEngine.Status.VERIFIED, engine.status());
+        assertNull(engine.lastSentPhase());
+        assertEquals(new Vault.Entry(EXISTING, null, DRAFT), vault.get(KEY));
+        signal(Signal.LOGIN_PROMPT);
+        assertNull(engine.expected());
+        vault.update(KEY, entry -> new Vault.Entry(entry.active(), null, null));
+        signal(Signal.LOGOUT_SUCCESS);
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        chat("Wrong password!");
+        signal(Signal.SESSION_RESTORED);
+        signal(Signal.LOGOUT_SUCCESS);
+        signal(Signal.LOGIN_PROMPT);
+        tick(AuthEngine.REAUTH_COOLDOWN_MS);
+        assertEquals(AuthEngine.Status.REJECTED, engine.status());
+        assertEquals(1, active.sent.size());
+        active = new FakeConnection(KEY);
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertTrue(active.sent.isEmpty(), "A rejected reauth credential stays suppressed across reconnect");
+    }
+
+    @Test void oldTimersCannotCancelReauthAndCompetingManualLoginStopsTheCycle() throws Exception {
+        verifyLogin();
+        tick(1_000);
+        signal(Signal.LOGOUT_SUCCESS);
+        signal(Signal.LOGIN_PROMPT);
+        tick(AuthEngine.WINDOW_MS - 1_000); // Initial flight timer fires during the new flight.
+        assertEquals(AuthEngine.Status.AWAITING_RESULT, engine.status());
+        signal(Signal.LOGIN_SUCCESS);
+        tick(AuthEngine.REAUTH_COOLDOWN_MS);
+        signal(Signal.LOGOUT_SUCCESS);
+        signal(Signal.LOGIN_PROMPT);
+        engine.external(active, Phase.GAME, "login", false);
+        signal(Signal.LOGIN_SUCCESS);
+        signal(Signal.LOGOUT_SUCCESS);
+        signal(Signal.LOGIN_PROMPT);
+        tick(AuthEngine.WINDOW_MS);
+        assertEquals(AuthEngine.Status.EXTERNAL_SUBMISSION, engine.status());
+        assertEquals(2, active.sent.size());
+    }
+
+    @Test void competingManualLoginBeforeTheNewPromptConsumesTheRearm() throws Exception {
+        verifyLogin();
+        signal(Signal.LOGOUT_SUCCESS);
+        engine.external(active, Phase.GAME, "login", false);
+        signal(Signal.LOGIN_SUCCESS);
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(AuthEngine.Status.EXTERNAL_SUBMISSION, engine.status());
+        assertEquals(1, active.sent.size());
+    }
+
+    @Test void reauthWindowExpiresAndCannotSurviveLeavingGameOrReloading() throws Exception {
+        for (String invalidation : java.util.List.of("expiry", "phase", "reload", "disconnect")) {
+            active = new FakeConnection(KEY);
+            verifyLogin();
+            signal(Signal.LOGOUT_SUCCESS);
+            signal(Signal.LOGIN_PROMPT);
+            // Prevent dispatch without consuming the ticket, so the timer can outlive the window.
+            if (invalidation.equals("expiry")) {
+                active.phase = Phase.CONFIGURATION;
+                tick(AuthEngine.WINDOW_MS);
+                active.phase = Phase.GAME;
+            } else if (invalidation.equals("phase")) {
+                engine.advance(active, Phase.CONFIGURATION);
+                engine.advance(active, Phase.GAME);
+            } else if (invalidation.equals("reload")) {
+                engine.replace(engine.settings());
+            } else {
+                var previous = active;
+                active = new FakeConnection(KEY);
+                engine.disconnect();
+                tick(300);
+                assertEquals(1, previous.sent.size());
+                continue;
+            }
+            signal(Signal.LOGIN_PROMPT);
+            tick(300);
+            assertEquals(1, active.sent.size(), invalidation);
+        }
+    }
+
+    @Test void customExactLogoutTriggerRearmsButPresetLiteralDoesNot() throws Exception {
+        var custom = new java.util.HashMap<>(EN);
+        custom.remove(value(EN, Signal.LOGOUT_SUCCESS));
+        custom.put("Local backend ended the login session.", Signal.LOGOUT_SUCCESS);
+        engine.replace(settings(true, true, true, Layout.PASSWORD_CONFIRM, custom, Map.of()));
+        verifyLogin();
+        signal(Signal.LOGOUT_SUCCESS);
+        chat("[Auth] Local backend ended the login session.");
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        chat("Local backend ended the login session.");
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(2, active.sent.size());
+    }
+
+    private void verifyLogin() throws Exception {
+        setActive(EXISTING);
+        signal(Signal.LOGIN_PROMPT);
+        tick(300);
+        assertEquals(1, active.sent.size());
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(AuthEngine.Status.VERIFIED, engine.status());
+    }
+
     @Test void unknownAccountPortAndSubdomainCannotSendOrMakePendingCredentials() throws Exception {
         for (ProfileKey unknown : new ProfileKey[]{key(UUID.randomUUID(), KEY.server().toString()),
             key(ACCOUNT, "auth.example.invalid:25566"), key(ACCOUNT, "other.auth.example.invalid:25565"),

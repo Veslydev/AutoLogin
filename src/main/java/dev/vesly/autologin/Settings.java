@@ -163,7 +163,10 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
                 }
                 Preset preset = option(Preset.class, string(entry, "preset", "NONE"));
                 var triggers = new LinkedHashMap<String, Signal>();
-                for (Trigger trigger : Rules.preset(preset)) triggers.put(trigger.text(), trigger.signal());
+                var presetTriggers = Rules.preset(preset);
+                for (Trigger trigger : presetTriggers) {
+                    if (!trigger.signal().reauthSignal()) triggers.put(trigger.text(), trigger.signal());
+                }
                 for (var triggerValue : array(entry, "triggers", 64)) {
                     JsonObject triggerObject = object(triggerValue);
                     fields(triggerObject, Set.of("signal", "text"));
@@ -171,6 +174,8 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
                         string(triggerObject, "text", ""));
                     if (triggers.putIfAbsent(trigger.text(), trigger.signal()) != null) throw invalid();
                 }
+                // A pre-existing literal trigger takes priority over the new session signals.
+                for (Trigger trigger : presetTriggers) triggers.putIfAbsent(trigger.text(), trigger.signal());
                 var partial = new ArrayList<Trigger>();
                 for (var valueOfPrompt : array(entry, "partialPrompts", 16)) {
                     JsonObject rule = object(valueOfPrompt);
