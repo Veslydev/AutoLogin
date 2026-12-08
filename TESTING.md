@@ -131,3 +131,15 @@ The native ZIPs contain Linux x86-64 executables with a highest referenced glibc
 | `AutoLogin-0.1.0+1.21.11` | [47956421536](https://github.com/Veslydev/AutoLogin/actions/runs/47956421536) | `b67c1ba8c331254c9eca5fe82335cce17524f5562afc412d8a5770462ee2f827` |
 
 The published core can drop an unhandled CONFIGURATION form before it reaches a downstream client, so manual fallback may require a direct connection. The verified chat presets do not cover different backends or message channels by implication. No tests used a live Microsoft account, delivered mail to an external mailbox, or captured controller credentials. No public release or deployment is part of this work.
+
+## Controller AutoSave regression (2026-12-08)
+
+Independently rerun from `fc5e3f37583b4d9529a336408ca94d44aeb5d53a` plus the three final test-only changes, in a separate temporary source tree with fresh loopback-only Paper/AuthMe worlds and SQLite databases. No production credentials, servers or Microsoft accounts were used. The controller uses the encrypted downstream login path and a local session-authority fixture.
+
+- JVM 26.3.0: **39/39 passed**, real Paper 26.3-273/AuthMe 6.0.1-b2770 GAME dialogs, generic headless registration and the six-stage manual controller journey.
+- JVM 1.21.11: **38/39 passed** in the chat fixture, including the complete six-stage controller journey with `/reg` and `/l`. The generic headless dialog test timed out because this fixture intentionally disabled GAME dialogs and that test only supplies dialog prompts. After enabling GAME dialogs on the isolated fixture, the exact failing test passed independently (**1/1**). Across the two appropriate fixture configurations all 39 tests passed; not a single all-green invocation.
+- Both real controller journeys verified manual registration, a different verified controller, enabled packet logging, an unverified claimed UUID, authorized manual login, and subsequent headless login. Unauthorized flows did not populate the vault. The spectator attempt did not populate it either. Synthetic passwords were checked against Zenith output.
+- [JVM CI](https://github.com/Veslydev/AutoLogin/actions/runs/47964907806) and [native CI](https://github.com/Veslydev/AutoLogin/actions/runs/47964906226) succeeded for the implementation commit; these CI jobs do not supply the optional real Paper controller fixture.
+- Partial prompt matching is literal whole-word/phrase matching on system messages, not regex. Manual CONFIGURATION-phase controller AutoSave remains unsupported by the pinned core's forwarding path; stored-credential headless CONFIGURATION authentication is separate.
+
+The independent runner used the pinned release JARs, Temurin 25, `--offline --no-daemon --max-workers=1`, `-PcontrollerPaperPort=46710 -PcontrollerPaperChat=false -PpaperPort=46710 -PpaperPhase=GAME` for 26.3.0, and the same parameters with port 46711 and `-PcontrollerPaperChat=true -Pmc=1.21.11` for 1.21.11. The targeted 1.21.11 rerun used `-PpaperPort=46711 -PpaperPhase=GAME test --tests '*pinnedBackendRegisters*'` after enabling GAME dialogs. Both isolated backends were stopped.

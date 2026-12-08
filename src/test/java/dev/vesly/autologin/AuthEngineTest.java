@@ -417,6 +417,17 @@ class AuthEngineTest {
         tick(AuthEngine.WINDOW_MS + 1);
         signal(Signal.LOGIN_SUCCESS);
         assertEquals(EXISTING, vault.get(KEY).active());
+        active = new FakeConnection(KEY);
+        active.controller = controller;
+        chat("Lütfen parolanızı girin: /l");
+        assertTrue(engine.controllerCommand(active, controller, () -> true, command));
+        FakeConnection previous = active;
+        active = new FakeConnection(KEY.at(ProfileKey.Endpoint.parse("auth.example.invalid:25567")));
+        engine.disconnect();
+        tick(0);
+        assertTrue(previous.sent.isEmpty());
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(EXISTING, vault.get(KEY).active());
     }
 
     @Test void partialPromptsUseWholeWordsAndNeverSaveToAnAliasOrUnknownEndpoint() throws Exception {

@@ -3,6 +3,7 @@ package dev.vesly.autologin;
 import com.zenith.feature.api.sessionserver.SessionServerApi;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import it.unimi.dsi.fastutil.ints.IntSets;
+import org.geysermc.mcprotocollib.auth.GameProfile;
 import org.geysermc.mcprotocollib.network.Session;
 import org.geysermc.mcprotocollib.network.packet.Packet;
 import org.geysermc.mcprotocollib.network.tcp.TcpClientSession;
@@ -34,11 +35,17 @@ final class FixtureController implements AutoCloseable {
     final CopyOnWriteArrayList<String> loginTrace = new CopyOnWriteArrayList<>();
 
     FixtureController(int port, String name, UUID authenticatedId, FixtureSessionAuthority authority) throws GeneralSecurityException {
+        this(port, name, authenticatedId, authority, null);
+    }
+
+    FixtureController(int port, String name, UUID authenticatedId, FixtureSessionAuthority authority, UUID claimedId)
+            throws GeneralSecurityException {
         var generator = KeyGenerator.getInstance("AES");
         generator.init(128);
         SecretKey key = generator.generateKey();
         var world = fixtureWorld();
-        session = new TcpClientSession("127.0.0.1", port, "127.0.0.1", 0, new MinecraftProtocol(name), manager) {
+        var protocol = new MinecraftProtocol(new GameProfile(claimedId == null ? UUID.randomUUID() : claimedId, name), null);
+        session = new TcpClientSession("127.0.0.1", port, "127.0.0.1", 0, protocol, manager) {
             @Override public PalettedWorldState getPalettedWorldState() { return world; }
         };
         session.addListener(new ClientListener(ProtocolState.LOGIN, false) {

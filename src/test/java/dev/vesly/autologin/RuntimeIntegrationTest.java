@@ -215,13 +215,17 @@ class RuntimeIntegrationTest {
         try (var authority = new FixtureSessionAuthority(temporary); var listener = listener()) {
             var local = new ProfileKey("offline:" + name, new ProfileKey.Endpoint("127.0.0.1", listener.getLocalPort()));
             Path dir = temporary.resolve("controller-runtime");
-            for (int stage = 0; stage < 4; stage++) {
+            for (int stage = 0; stage < 6; stage++) {
                 boolean register = stage == 0;
                 boolean wrongController = stage == 1;
-                boolean headless = stage == 3;
+                boolean packetLogging = stage == 2;
+                boolean unverified = stage == 3;
+                boolean headless = stage == 5;
+                boolean saves = !wrongController && !packetLogging && !unverified;
                 int port;
                 try (var reserve = listener()) { port = reserve.getLocalPort(); }
-                try (var proxy = new ProxyProcess(dir, listener.getLocalPort(), name, 0, new Downstream(port, authority.javaOptions()));
+                try (var proxy = new ProxyProcess(dir, listener.getLocalPort(), name, 0,
+                         new Downstream(port, authority.javaOptions(), !unverified, packetLogging));
                      var socket = listener.accept(); var wire = new Wire(socket);
                      var paper = new Socket(LOOPBACK, CONTROLLER_PORT)) {
                     wire.hello();
@@ -240,12 +244,14 @@ class RuntimeIntegrationTest {
                             proxy.awaitExpected(local, ProtocolState.GAME, expected);
                             UUID connectedController = wrongController ? spectator : owner;
                             try (var actor = new FixtureController(port, wrongController ? "ALFixtureOther" : "ALFixtureOwner",
-                                    connectedController, authority)) {
+                                    connectedController, authority, unverified ? owner : null)) {
                                 assertTrue(actor.ready.await(25, TimeUnit.SECONDS), () -> "Owner did not reach GAME: " + actor.loginTrace
                                     + "; auth fixture: " + proxy.connectionDiagnostics());
-                                proxy.awaitController(connectedController);
+                                if (!unverified) proxy.awaitController(connectedController);
+                                else proxy.awaitStatus("Verified GAME controller: none (Zenith downstream verification is disabled)",
+                                    "An offline claim must not be accepted as the controller UUID");
                                 proxy.awaitExpected(local, ProtocolState.GAME, expected);
-                                if (!CONTROLLER_CHAT && !wrongController) {
+                                if (!CONTROLLER_CHAT && saves) {
                                     assertTrue(actor.dialog.await(5, TimeUnit.SECONDS), "AuthMe GAME dialog did not reach the controller");
                                 }
                                 String command = CONTROLLER_CHAT ? (register ? "reg" : "l") : (register ? "register" : "login");
@@ -259,7 +265,7 @@ class RuntimeIntegrationTest {
                                 assertEquals(Vault.Entry.EMPTY, proxy.vault.get(local));
                                 actor.command(command + " " + secret.password() + (register ? " " + secret.password() : ""));
                                 proxy.await(register ? "Successfully registered!" : "Successful login!");
-                                if (wrongController) assertEquals(Vault.Entry.EMPTY, proxy.vault.get(local));
+                                if (!saves) assertEquals(Vault.Entry.EMPTY, proxy.vault.get(local));
                                 else assertTrue(secret.equals(proxy.vault.get(local).active()), "Authorized controller submission was not saved");
                             }
                         }
@@ -274,7 +280,7 @@ class RuntimeIntegrationTest {
                 }
             }
         }
-        System.out.println("PASS: authenticated downstream controller registered and logged in manually; another verified controller and a spectator did not save; headless reconnect used the saved vault.");
+        System.out.println("PASS: authenticated downstream controller registered and logged in manually; logging, a claimed offline UUID, another verified controller and a spectator did not save; headless reconnect used the saved vault.");
     }
 
     @Test void pinnedBackendRegistersAndReusesTheExplicitOfflineProfileAfterReconnect() throws Exception {
@@ -419,7 +425,7 @@ class RuntimeIntegrationTest {
         }
     }
 
-    private record Downstream(int port, List<String> options) {}
+    private record Downstream(int port, List<String> options, boolean verify, boolean packetLogging) {}
 
     private static final class ProxyProcess implements AutoCloseable {
         final List<String> log = new ArrayList<>();
@@ -447,14 +453,17 @@ class RuntimeIntegrationTest {
                 {"authentication":{"accountType":"offline","username":"%s","offlineUUID":"%s"},
                 "client":{"autoConnect":true,"bindAddress":"127.0.0.1","server":{"address":"127.0.0.1","port":%d},
                   "viaversion":{"enabled":%s,"autoProtocolVersion":false,"protocolVersion":%d},"extra":{"logChatMessages":true}},
-                "server":{"enabled":%s,"bind":{"address":"127.0.0.1","port":%d},"healthCheck":false,"verifyUsers":true,
+                "server":{"enabled":%s,"bind":{"address":"127.0.0.1","port":%d},"healthCheck":false,"verifyUsers":%s,
                   "connectionTestOnStart":false,"queueStatusRefreshWhileNotOn2b2t":false,"viaversion":{"enabled":false},
                   "extra":{"whitelist":{"enable":false,"autoAddClient":false}},"spectator":{"whitelistEnabled":false},
                   "ping":{"lanBroadcast":false},"loginRateLimiter":{"enabled":false}},
-                "inGameCommands":{"enable":false},
+                "inGameCommands":{"enable":false},"debug":{"packetLog":{"enabled":%s,
+                  "packetFilterList":["clientintentionpacket"],"serverPacketLog":{"received":true,"receivedBody":true},
+                  "clientPacketLog":{"preSent":true,"preSentBody":true}}},
                 "discord":{"enable":false},"database":{"enabled":false},"plugins":{"enabled":true}}
                 """.formatted(username, OFFLINE_ID, port, backendProtocol != 0, backendProtocol,
-                    downstream != null, downstream == null ? 0 : downstream.port));
+                    downstream != null, downstream == null ? 0 : downstream.port, downstream == null || downstream.verify,
+                    downstream != null && downstream.packetLogging));
             Files.writeString(dir.resolve("launch_config.json"), """
                 {"auto_update":false,"auto_update_launcher":false,"release_channel":"%s.%s"}
                 """.formatted(NATIVE == null ? "java" : "linux", RELEASE_MC));
