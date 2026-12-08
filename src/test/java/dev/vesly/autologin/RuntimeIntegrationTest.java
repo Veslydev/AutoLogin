@@ -1,5 +1,7 @@
 package dev.vesly.autologin;
 
+import dev.vesly.autologin.Rules.Action;
+
 import com.viaversion.nbt.io.MNBTIO;
 import com.viaversion.nbt.tag.CompoundTag;
 import io.netty.buffer.Unpooled;
@@ -59,6 +61,8 @@ class RuntimeIntegrationTest {
     private static final boolean PAPER_EMAIL = Boolean.getBoolean("autologin.paperEmail");
     private static final boolean PAPER_EMAIL_ONLY = Boolean.getBoolean("autologin.paperEmailOnly");
     private static final boolean PAPER_WRONG_PASSWORD = Boolean.getBoolean("autologin.paperWrongPassword");
+    private static final Integer CONTROLLER_PORT = Integer.getInteger("autologin.controllerPaperPort");
+    private static final boolean CONTROLLER_CHAT = Boolean.getBoolean("autologin.controllerPaperChat");
     private static final int BACKEND_PROTOCOL = Integer.getInteger("autologin.backendProtocol", 0);
     private static final String NATIVE = System.getProperty("autologin.nativeBinary");
     private static final String FIXTURE_EMAIL = "al-fixture@example.invalid";
@@ -199,6 +203,84 @@ class RuntimeIntegrationTest {
             }
         }
         System.out.println("PASS: standalone editor and proxy shared the encrypted offline vault across fresh connections.");
+    }
+
+    @Test void authenticatedMinecraftControllerSavesRealAuthMeCredentialsAndHeadlessReconnectUsesThem() throws Exception {
+        assumeTrue(RUNTIME != null && PLUGIN != null && CONTROLLER_PORT != null,
+            "Supply a loopback Paper/AuthMe GAME backend with controllerPaperPort");
+        UUID owner = UUID.fromString("26ebabd9-afb6-4d59-8757-d8202e42c906");
+        UUID spectator = UUID.fromString("41a4b866-ef08-4e10-9d30-6ca51e0c4355");
+        String name = "ALC" + UUID.randomUUID().toString().substring(0, 8);
+        var secret = new Vault.Secret("LocalControllerFixture935", null);
+        try (var authority = new FixtureSessionAuthority(temporary); var listener = listener()) {
+            var local = new ProfileKey("offline:" + name, new ProfileKey.Endpoint("127.0.0.1", listener.getLocalPort()));
+            Path dir = temporary.resolve("controller-runtime");
+            for (int stage = 0; stage < 6; stage++) {
+                boolean register = stage == 0;
+                boolean wrongController = stage == 1;
+                boolean packetLogging = stage == 2;
+                boolean unverified = stage == 3;
+                boolean headless = stage == 5;
+                boolean saves = !wrongController && !packetLogging && !unverified;
+                int port;
+                try (var reserve = listener()) { port = reserve.getLocalPort(); }
+                try (var proxy = new ProxyProcess(dir, listener.getLocalPort(), name, 0,
+                         new Downstream(port, authority.javaOptions(), !unverified, packetLogging));
+                     var socket = listener.accept(); var wire = new Wire(socket);
+                     var paper = new Socket(LOOPBACK, CONTROLLER_PORT)) {
+                    wire.hello();
+                    proxy.controllerProfile(local, owner, headless);
+                    if (stage == 1) proxy.vault.update(local, ignored -> Vault.Entry.EMPTY);
+                    for (byte[] frame : wire.initial) paper.getOutputStream().write(frame);
+                    paper.getOutputStream().flush();
+                    Thread toPaper = Thread.startVirtualThread(() -> transfer(socket, paper));
+                    Thread toProxy = Thread.startVirtualThread(() -> transfer(paper, socket));
+                    try {
+                        if (headless) {
+                            proxy.await("Successful login!");
+                        } else {
+                            proxy.await("Server started.");
+                            Action expected = register ? Action.REGISTER : Action.LOGIN;
+                            proxy.awaitExpected(local, ProtocolState.GAME, expected);
+                            UUID connectedController = wrongController ? spectator : owner;
+                            try (var actor = new FixtureController(port, wrongController ? "ALFixtureOther" : "ALFixtureOwner",
+                                    connectedController, authority, unverified ? owner : null)) {
+                                assertTrue(actor.ready.await(25, TimeUnit.SECONDS), () -> "Owner did not reach GAME: " + actor.loginTrace
+                                    + "; auth fixture: " + proxy.connectionDiagnostics());
+                                if (!unverified) proxy.awaitController(connectedController);
+                                else proxy.awaitStatus("Verified GAME controller: none (Zenith downstream verification is disabled)",
+                                    "An offline claim must not be accepted as the controller UUID");
+                                proxy.awaitExpected(local, ProtocolState.GAME, expected);
+                                if (!CONTROLLER_CHAT && saves) {
+                                    assertTrue(actor.dialog.await(5, TimeUnit.SECONDS), "AuthMe GAME dialog did not reach the controller");
+                                }
+                                String command = CONTROLLER_CHAT ? (register ? "reg" : "l") : (register ? "register" : "login");
+                                if (register) {
+                                    try (var viewer = new FixtureController(port, "ALFixtureViewer", spectator, authority)) {
+                                        assertTrue(viewer.ready.await(15, TimeUnit.SECONDS), () -> "Spectator did not reach GAME: " + viewer.loginTrace);
+                                        viewer.command(command + " SpectatorOnlyFixture735 SpectatorOnlyFixture735");
+                                        assertEquals(Vault.Entry.EMPTY, proxy.vault.get(local));
+                                    }
+                                }
+                                assertEquals(Vault.Entry.EMPTY, proxy.vault.get(local));
+                                actor.command(command + " " + secret.password() + (register ? " " + secret.password() : ""));
+                                proxy.await(register ? "Successfully registered!" : "Successful login!");
+                                if (!saves) assertEquals(Vault.Entry.EMPTY, proxy.vault.get(local));
+                                else assertTrue(secret.equals(proxy.vault.get(local).active()), "Authorized controller submission was not saved");
+                            }
+                        }
+                        assertFalse(proxy.contains(secret.password()));
+                        assertFalse(proxy.contains("SpectatorOnlyFixture735"));
+                    } finally {
+                        paper.close();
+                        socket.close();
+                        toPaper.join(1000);
+                        toProxy.join(1000);
+                    }
+                }
+            }
+        }
+        System.out.println("PASS: authenticated downstream controller registered and logged in manually; logging, a claimed offline UUID, another verified controller and a spectator did not save; headless reconnect used the saved vault.");
     }
 
     @Test void pinnedBackendRegistersAndReusesTheExplicitOfflineProfileAfterReconnect() throws Exception {
@@ -343,6 +425,8 @@ class RuntimeIntegrationTest {
         }
     }
 
+    private record Downstream(int port, List<String> options, boolean verify, boolean packetLogging) {}
+
     private static final class ProxyProcess implements AutoCloseable {
         final List<String> log = new ArrayList<>();
         final PrivateFiles files;
@@ -356,6 +440,10 @@ class RuntimeIntegrationTest {
         }
 
         ProxyProcess(Path dir, int port, String username, int backendProtocol) throws IOException {
+            this(dir, port, username, backendProtocol, null);
+        }
+
+        ProxyProcess(Path dir, int port, String username, int backendProtocol, Downstream downstream) throws IOException {
             this.port = port;
             Files.createDirectories(dir.resolve("plugins"));
             files = new PrivateFiles(dir.resolve(PrivateFiles.DIRECTORY));
@@ -365,16 +453,24 @@ class RuntimeIntegrationTest {
                 {"authentication":{"accountType":"offline","username":"%s","offlineUUID":"%s"},
                 "client":{"autoConnect":true,"bindAddress":"127.0.0.1","server":{"address":"127.0.0.1","port":%d},
                   "viaversion":{"enabled":%s,"autoProtocolVersion":false,"protocolVersion":%d},"extra":{"logChatMessages":true}},
-                "server":{"enabled":false,"bind":{"address":"127.0.0.1","port":0},"healthCheck":false,
-                  "connectionTestOnStart":false,"queueStatusRefreshWhileNotOn2b2t":false,"viaversion":{"enabled":false}},
+                "server":{"enabled":%s,"bind":{"address":"127.0.0.1","port":%d},"healthCheck":false,"verifyUsers":%s,
+                  "connectionTestOnStart":false,"queueStatusRefreshWhileNotOn2b2t":false,"viaversion":{"enabled":false},
+                  "extra":{"whitelist":{"enable":false,"autoAddClient":false}},"spectator":{"whitelistEnabled":false},
+                  "ping":{"lanBroadcast":false},"loginRateLimiter":{"enabled":false}},
+                "inGameCommands":{"enable":false},"debug":{"packetLog":{"enabled":%s,
+                  "packetFilterList":["clientintentionpacket"],"serverPacketLog":{"received":true,"receivedBody":true},
+                  "clientPacketLog":{"preSent":true,"preSentBody":true}}},
                 "discord":{"enable":false},"database":{"enabled":false},"plugins":{"enabled":true}}
-                """.formatted(username, OFFLINE_ID, port, backendProtocol != 0, backendProtocol));
+                """.formatted(username, OFFLINE_ID, port, backendProtocol != 0, backendProtocol,
+                    downstream != null, downstream == null ? 0 : downstream.port, downstream == null || downstream.verify,
+                    downstream != null && downstream.packetLogging));
             Files.writeString(dir.resolve("launch_config.json"), """
                 {"auto_update":false,"auto_update_launcher":false,"release_channel":"%s.%s"}
                 """.formatted(NATIVE == null ? "java" : "linux", RELEASE_MC));
-            ProcessBuilder start = NATIVE == null
-                ? new ProcessBuilder(javaPath(), "-XX:ActiveProcessorCount=2", "-Xmx512m", "-jar", RUNTIME)
-                : new ProcessBuilder(NATIVE, "-XX:ActiveProcessorCount=2", "-Xmx512m");
+            var args = new ArrayList<>(List.of(NATIVE == null ? javaPath() : NATIVE, "-XX:ActiveProcessorCount=2", "-Xmx512m"));
+            if (downstream != null) args.addAll(downstream.options);
+            if (NATIVE == null) args.addAll(List.of("-jar", RUNTIME));
+            ProcessBuilder start = new ProcessBuilder(args);
             process = start.directory(dir.toFile()).redirectErrorStream(true).start();
             reader = Thread.startVirtualThread(() -> {
                 try (var input = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
@@ -417,13 +513,43 @@ class RuntimeIntegrationTest {
         }
 
         void awaitExpected(ProfileKey profile, ProtocolState phase) throws Exception {
-            String expected = "Expected: LOGIN in " + phase + " for " + profile;
+            awaitExpected(profile, phase, Action.LOGIN);
+        }
+
+        void awaitExpected(ProfileKey profile, ProtocolState phase, Action action) throws Exception {
+            String expected = "Expected: " + action + " in " + phase + " for " + profile;
+            awaitStatus(expected, "No eligible local prompt appeared");
+        }
+
+        void awaitController(UUID controller) throws Exception {
+            awaitStatus("Verified GAME controller: " + controller, "Controller proof unavailable");
+        }
+
+        private void awaitStatus(String expected, String failure) throws Exception {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             while (!contains(expected) && System.nanoTime() - deadline < 0) {
                 command("autologin status");
                 Thread.sleep(80);
             }
-            assertTrue(contains(expected), "No eligible local prompt appeared");
+            assertTrue(contains(expected), () -> failure + ": " + connectionDiagnostics());
+        }
+
+        void controllerProfile(ProfileKey key, UUID owner, boolean headless) throws Exception {
+            await("Loading Plugin: autologin");
+            files.locked(() -> {
+                files.write("config.json", """
+                    {"enabled":true,"profiles":[{"account":"%s","server":"%s","login":%s,"register":false,
+                      "authmeDialogs":true,"autosaveController":"%s","delayMs":50,"loginCommand":"%s","registerCommand":"%s",
+                      "triggers":[{"signal":"REGISTER_SUCCESS","text":"Successfully registered!"},
+                        {"signal":"LOGIN_SUCCESS","text":"Successful login!"},{"signal":"FAILURE","text":"Wrong password!"}],
+                      "partialPrompts":[{"signal":"REGISTER_PROMPT","text":"register to the server"},
+                        {"signal":"LOGIN_PROMPT","text":"login with the command"}]}]}
+                    """.formatted(key.account(), key.server(), headless, owner, CONTROLLER_CHAT ? "l" : "login", CONTROLLER_CHAT ? "reg" : "register")
+                    .getBytes(StandardCharsets.UTF_8));
+                return null;
+            });
+            command("autologin config reload");
+            await("Configuration reloaded.");
         }
 
         void command(String input) throws IOException {
@@ -437,6 +563,14 @@ class RuntimeIntegrationTest {
         }
 
         long count(String value) { synchronized (log) { return log.stream().filter(line -> line.contains(value)).count(); } }
+
+        String connectionDiagnostics() {
+            synchronized (log) {
+                return log.stream().filter(line -> line.contains("FixtureOwner") || line.contains("Exception")
+                    || line.contains("hasJoined") || line.contains("[Server]") || line.contains("Verified GAME controller:"))
+                    .distinct().limit(20).toList().toString();
+            }
+        }
 
         void await(String expected) throws InterruptedException {
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(35);

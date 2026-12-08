@@ -24,12 +24,23 @@ final class Rules {
     record Trigger(Signal signal, String text) {
         Trigger {
             if (signal == null || text == null || text.length() > 256 || text.length() < 5
-                || text.codePoints().anyMatch(cp -> Character.isISOControl(cp) || Character.getType(cp) == Character.FORMAT)
+                || text.codePoints().anyMatch(Rules::unsafeText)
                 || !text.equals(text.strip()) || text.startsWith("<") || text.startsWith("/")
                 || text.codePoints().noneMatch(Character::isLetter)) {
                 throw new IllegalArgumentException("Invalid literal trigger");
             }
         }
+    }
+
+    static boolean unsafeText(int cp) { return Character.isISOControl(cp) || Character.getType(cp) == Character.FORMAT; }
+    static boolean word(int cp) { return Character.isLetterOrDigit(cp) || cp == '_' || Character.getType(cp) == Character.NON_SPACING_MARK; }
+
+    static boolean containsWords(String text, String literal) {
+        for (int i = text.indexOf(literal); i >= 0; i = text.indexOf(literal, i + 1)) {
+            int end = i + literal.length();
+            if ((i == 0 || !word(text.codePointBefore(i))) && (end == text.length() || !word(text.codePointAt(end)))) return true;
+        }
+        return false;
     }
 
     static List<Trigger> preset(Preset preset) {

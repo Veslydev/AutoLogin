@@ -35,6 +35,25 @@ record Prompt(Phase phase, Action action, Layout layout, Route route, String com
         return text.length() <= 256 ? new Submission(phase, route, text, Map.of()) : null;
     }
 
+    Vault.Secret parseControllerCommand(String line) {
+        if (phase != Phase.GAME || route == Route.DIALOG_CUSTOM || line.length() > 256 || !line.startsWith(command + " ")) return null;
+        String[] words = line.substring(command.length() + 1).split(" ", -1);
+        if (words.length != layout.arguments.size()) return null;
+        String password = null;
+        String email = null;
+        for (int i = 0; i < words.length; i++) {
+            if (layout.arguments.get(i).equals("password")) password = words[i];
+            if (layout.arguments.get(i).equals("email")) email = words[i];
+        }
+        try {
+            var secret = new Vault.Secret(password, email);
+            var expected = bind(secret);
+            return expected != null && expected.command().equals(line) ? secret : null;
+        } catch (IllegalArgumentException invalidInput) {
+            return null;
+        }
+    }
+
     record Submission(Phase phase, Route route, String command, Map<String, String> inputs) {
         @Override public String toString() { return "[redacted auth submission]"; }
     }

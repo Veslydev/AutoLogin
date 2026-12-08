@@ -358,6 +358,110 @@ class AuthEngineTest {
         assertTrue(active.sent.isEmpty());
     }
 
+    @Test void persistentlyAuthorizedControllerSavesManualAliasOnlyAfterSuccess() throws Exception {
+        UUID controller = UUID.randomUUID();
+        active.controller = controller;
+        controllerSettings(controller, Map.of());
+        chat("Сервер просит ПОДТВЕРДИТЬ РЕГИСТРАЦИЮ /reg");
+        tick(300);
+        assertTrue(active.sent.isEmpty(), "An attached authorized controller gets the expected prompt");
+        String command = "reg " + DRAFT.password() + " " + DRAFT.password();
+        assertFalse(engine.controllerCommand(active, UUID.randomUUID(), () -> true, command));
+        assertFalse(engine.controllerCommand(active, controller, () -> false, command));
+        assertFalse(engine.controllerCommand(active, controller, () -> true, "register " + DRAFT.password()));
+        assertFalse(engine.controllerCommand(active, controller, () -> true, "reg " + DRAFT.password() + " WrongConfirmation"));
+        assertTrue(engine.controllerCommand(active, controller, () -> true, command));
+        assertEquals(Vault.Entry.EMPTY, vault.get(KEY));
+        tick(0);
+        assertEquals(1, active.sent.size());
+        assertTrue(command.equals(active.sent.getFirst().command()));
+        assertEquals(Vault.Entry.EMPTY, vault.get(KEY));
+        signal(Signal.REGISTER_SUCCESS);
+        assertTrue(DRAFT.password().equals(vault.get(KEY).active().password()));
+
+        active = new FakeConnection(KEY);
+        chat("Lütfen parolanızı girin: /l");
+        tick(300);
+        assertEquals(1, active.sent.size());
+        assertTrue(("l " + DRAFT.password()).equals(active.sent.getFirst().command()));
+    }
+
+    @Test void controllerCandidateNeverSurvivesFailureLossOfControlOrLogging() throws Exception {
+        UUID controller = UUID.randomUUID();
+        controllerSettings(controller, Map.of());
+        setActive(EXISTING);
+        String command = "l " + DRAFT.password();
+        active.controller = controller;
+        chat("Lütfen parolanızı girin: /l");
+        active.packetLogging = true;
+        assertFalse(engine.controllerCommand(active, controller, () -> true, command));
+        active.packetLogging = false;
+        assertTrue(engine.controllerCommand(active, controller, () -> true, command));
+        tick(0);
+        chat("Wrong password!");
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(EXISTING, vault.get(KEY).active());
+        active = new FakeConnection(KEY);
+        active.controller = controller;
+        var stillController = new java.util.concurrent.atomic.AtomicBoolean(true);
+        chat("Lütfen parolanızı girin: /l");
+        assertTrue(engine.controllerCommand(active, controller, stillController::get, command));
+        tick(0);
+        stillController.set(false);
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(EXISTING, vault.get(KEY).active());
+        active = new FakeConnection(KEY);
+        active.controller = controller;
+        chat("Lütfen parolanızı girin: /l");
+        assertTrue(engine.controllerCommand(active, controller, () -> true, command));
+        tick(AuthEngine.WINDOW_MS + 1);
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(EXISTING, vault.get(KEY).active());
+        active = new FakeConnection(KEY);
+        active.controller = controller;
+        chat("Lütfen parolanızı girin: /l");
+        assertTrue(engine.controllerCommand(active, controller, () -> true, command));
+        FakeConnection previous = active;
+        active = new FakeConnection(KEY.at(ProfileKey.Endpoint.parse("auth.example.invalid:25567")));
+        engine.disconnect();
+        tick(0);
+        assertTrue(previous.sent.isEmpty());
+        signal(Signal.LOGIN_SUCCESS);
+        assertEquals(EXISTING, vault.get(KEY).active());
+    }
+
+    @Test void partialPromptsUseWholeWordsAndNeverSaveToAnAliasOrUnknownEndpoint() throws Exception {
+        UUID controller = UUID.randomUUID();
+        ProfileKey alias = KEY.at(ProfileKey.Endpoint.parse("alias.example.invalid:25565"));
+        controllerSettings(controller, Map.of(alias, KEY));
+        active = new FakeConnection(alias);
+        active.controller = controller;
+        chat("Вам необходимо подтвердить регистрацию сейчас");
+        assertFalse(engine.controllerCommand(active, controller, () -> true, "reg FixturePass012 FixturePass012"));
+        active = new FakeConnection(KEY.at(ProfileKey.Endpoint.parse("unknown.example.invalid:25565")));
+        active.controller = controller;
+        chat("Вам необходимо подтвердить регистрацию сейчас");
+        assertFalse(engine.controllerCommand(active, controller, () -> true, "reg FixturePass012 FixturePass012"));
+        active = new FakeConnection(KEY);
+        active.controller = controller;
+        chat("<player> Lütfen parolanızı girin");
+        assertEquals(AuthEngine.Status.IDLE, engine.status());
+        chat("парольпароль parolanızı girinXYZ");
+        assertEquals(AuthEngine.Status.IDLE, engine.status());
+        chat("подтвердить регистрацию; parolanızı girin");
+        assertEquals(AuthEngine.Status.IDLE, engine.status(), "Conflicting partial rules are ignored");
+        chat("[Auth] Lütfen parolanızı girin");
+        assertNotNull(engine.expected());
+        assertEquals(Action.LOGIN, engine.expected().action());
+    }
+
+    private void controllerSettings(UUID controller, Map<ProfileKey, ProfileKey> aliases) {
+        var profile = new Settings.Profile(true, false, false, true, 300, Preset.NONE, "l", "reg", Layout.PASSWORD_CONFIRM,
+            java.util.List.of(), EN, controller, java.util.List.of(new Trigger(Signal.REGISTER_PROMPT, "подтвердить регистрацию"),
+                new Trigger(Signal.LOGIN_PROMPT, "parolanızı girin")));
+        engine.replace(new Settings(true, Map.of(KEY, profile), aliases));
+    }
+
     @Test void sourcePresetsUseOnlyLiteralSystemPromptsAndTheDocumentedDefaultCommands() throws Exception {
         var loginText = Map.of(Preset.OPENLOGIN_EN, "Use the command /login <password>",
             Preset.NLOGIN_EN, "Use the command /login <password>.",
@@ -404,12 +508,14 @@ class AuthEngineTest {
         final ArrayList<Prompt.Submission> sent = new ArrayList<>();
         Phase phase = Phase.GAME;
         boolean packetLogging;
+        UUID controller;
 
         FakeConnection(ProfileKey key) { this.key = key; }
         @Override public ProfileKey target() { return key; }
         @Override public boolean current() { return active == this; }
         @Override public boolean ready(Phase requested) { return requested == phase; }
         @Override public boolean packetLogging() { return packetLogging; }
+        @Override public boolean hasController(UUID uuid) { return uuid.equals(controller); }
         @Override public void schedule(int delayMs, Runnable task) { tasks.add(new Task(millis + delayMs, order++, task)); }
         @Override public boolean send(Prompt.Submission submission) { sent.add(submission); return true; }
     }
