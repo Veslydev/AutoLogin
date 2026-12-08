@@ -330,7 +330,7 @@ class RuntimeIntegrationTest {
                         if (headless) {
                             proxy.await("Successful login!");
                         } else {
-                            proxy.await("Server started.");
+                            if (TERMINAL_CHAT) proxy.await(register ? "register to the server" : "login with the command");
                             proxy.awaitExpected(local, ProtocolState.GAME, register ? Action.REGISTER : Action.LOGIN);
                             var savedBefore = proxy.vault.get(local);
                             String command = TERMINAL_CHAT ? (register ? "reg" : "l") : (register ? "register" : "login");
