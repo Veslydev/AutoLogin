@@ -171,4 +171,19 @@ Reproduction uses the bundled JDK 25 toolchain and the checksum-pinned official 
 
 The [JVM build matrix](https://github.com/Veslydev/AutoLogin/actions/runs/48032329890) passed **39 tests per runtime** with three optional real-backend tests skipped. Both README flowcharts parsed as Mermaid `flowchart-v2` with Mermaid 11.12.2. Packaging includes AutoLogin classes and metadata only in the JVM JARs. The native release archive remains a private CI artifact while licensing and corresponding-source/notice obligations for the combined image are unresolved.
 
-The [private native build](https://github.com/Veslydev/AutoLogin/actions/runs/48032328797) for 1.21.11 passed its loopback suite. Downloading the resulting executable and adding `-PnativeTestBinary=<downloaded executable>` to the 1.21.11 real-backend command above passed both terminal and trusted loopback tests again. The executable's SHA-256 is `bc1db4417b65c028002e14d0b1e720ce70c8745139c65f561f9b0799cc7f9b09`.
+Both jobs in the [private native build](https://github.com/Veslydev/AutoLogin/actions/runs/48032328797) passed the bundled loopback harness at code commit `0608c1082a0dcfb07f498983e1e12a8d67dba63c`. Each had 39 passes and three optional real-backend skips. The isolated runners used two CPUs and a 5 GiB builder heap with 6,787–6,822 MiB available before Gradle. Peak RSS was 6,036,724 KiB for 1.21.11 and 5,801,264 KiB for 26.3.0. There was no native compilation on the shared host.
+
+Both native executables were downloaded, checksummed, and tested again against Paper by adding `-PnativeTestBinary=<downloaded executable>` to each real-backend command above. Each executable passed both the terminal and trusted loopback journeys (2/2 on each version). The actual outputs were:
+
+```text
+PASS: real terminal say registered and logged in, headless reconnect used the saved vault, rejection and logging did not overwrite it, and output contained neither synthetic password.
+PASS: trusted loopback offline controller with whitelist off registered and logged in manually; logging and spectator did not save; headless reconnect used the vault.
+BUILD SUCCESSFUL
+```
+
+| Artifact | SHA-256 of the file, excluding the CI ZIP |
+| --- | --- |
+| `AutoLogin-0.1.0+26.3.0.jar` | `622a495715e852c426e8d3a998e7adf7adccf4ad5c31cbbb1cacad2ecf2ae0bd` |
+| `AutoLogin-0.1.0+1.21.11.jar` | `1f32a3b02896ec793af5644fa648ec0924cc4b4b4c39f524a60b8af5ddea93c7` |
+| Private native executable, 26.3.0 | `e0b07dffe7eb9d1404db0c0f37df098dc51e0f5a85ac12c1853eedb488f716a8` |
+| Private native executable, 1.21.11 | `bc1db4417b65c028002e14d0b1e720ce70c8745139c65f561f9b0799cc7f9b09` |
