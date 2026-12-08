@@ -84,7 +84,21 @@ Terminal equivalent: `autologin server terminal-autosave <account> <host:port> t
 - Exact system-chat prompts and success messages are the default. For an alternate server command, set `loginCommand` and `registerCommand` (for example `l` and `reg`) and add matching custom prompts. `trigger contains-add` or `partialPrompts` opt in to bounded whole-word or phrase matching for prompts only, such as `введите пароль` or `parolanızı girin`. Success and failure still use exact text.
 - **Manual CONFIGURATION controller capture is unsupported.** Both pinned Zenith cores drop AuthMe's upstream show-dialog packet before downstream forwarding in this phase. Supported AuthMe **GAME** dialogs work; stored credentials still work for headless CONFIGURATION auth.
 - No AutoSave on failure, expiry, disconnect before success, controller change, or reconfiguration. AutoSave refuses while Zenith packet logging is enabled. To change a saved password manually, disable automatic login for that profile first so the existing credential is not sent before you can type.
-- Use `autologin help` for settings and commands. The hidden editor remains available: `java -jar plugins/AutoLogin-0.1.0+26.3.0.jar put <account> <host:port>`. For the optional local draft workflow, use the editor's `draft` operation, enable the profile's `autosave` switch, and run `autologin submit draft login <account> <host:port>` at a prompt. See [TESTING.md](TESTING.md) for tested versions, commands, and checksums, and [SOURCES.md](SOURCES.md) for source and packaging details.
+- Use `autologin help` for settings and commands. The hidden editor remains available: `java -jar plugins/AutoLogin-0.1.1+26.3.0.jar put <account> <host:port>`. For the optional local draft workflow, use the editor's `draft` operation, enable the profile's `autosave` switch, and run `autologin submit draft login <account> <host:port>` at a prompt. See [TESTING.md](TESTING.md) for tested versions, commands, and checksums, and [SOURCES.md](SOURCES.md) for source and packaging details.
+
+### Same-connection login after logout
+
+For `authme-en`, the exact GAME system message `Logged out successfully!` reopens the login window after a verified login on the profile's exact `host:port`. AutoLogin waits for the next configured login prompt and uses the saved password if `login` is enabled. The server can log you out without a local `/logout` command. Player chat, action bars, repeated prompts, and aliases cannot rearm login.
+
+On a customized backend, add the exact message to the profile's `triggers`:
+
+```json
+{"signal":"LOGOUT_SUCCESS","text":"Logged out successfully!"}
+```
+
+AuthMe's exact session-restoration message (`Logged-in due Session Reconnection.` in English) can also establish that the server has authenticated the account before AutoLogin has sent a password. It does not save or validate a password. Other backends need an exact `SESSION_RESTORED` trigger for this path; silent authentication cannot establish it.
+
+Each logout gives one login attempt within 30 seconds. The connection allows up to three re-logins, with a five-second cooldown after each successful re-login. Wrong passwords and competing manual submissions stop the automated flow. Reconnect if the window, cooldown, or cap prevents a re-login. Registration and CONFIGURATION keep their existing limits.
 
 ## Password safety
 

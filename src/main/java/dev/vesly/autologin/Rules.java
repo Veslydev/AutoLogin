@@ -10,7 +10,11 @@ final class Rules {
     enum Action { LOGIN, REGISTER }
     enum Phase { CONFIGURATION, GAME }
     enum Preset { NONE, AUTHME_EN, AUTHME_TR, OPENLOGIN_EN, LIBRELOGIN_EN, LIMBOAUTH_EN, NLOGIN_EN }
-    enum Signal { LOGIN_PROMPT, REGISTER_PROMPT, LOGIN_SUCCESS, REGISTER_SUCCESS, FAILURE }
+    enum Signal {
+        LOGIN_PROMPT, REGISTER_PROMPT, LOGIN_SUCCESS, REGISTER_SUCCESS, SESSION_RESTORED, LOGOUT_SUCCESS, FAILURE;
+
+        boolean reauthSignal() { return this == LOGOUT_SUCCESS || this == SESSION_RESTORED; }
+    }
     enum Layout {
         PASSWORD("password"), PASSWORD_CONFIRM("password", "confirm"), PASSWORD_EMAIL("password", "email"),
         EMAIL_PASSWORD("email", "password"), EMAIL("email"), EMAIL_CONFIRM("email", "confirm");
@@ -51,6 +55,8 @@ final class Rules {
                 new Trigger(Signal.REGISTER_PROMPT, "Please, register to the server with the command: /register <password> <ConfirmPassword>"),
                 new Trigger(Signal.LOGIN_SUCCESS, "Successful login!"),
                 new Trigger(Signal.REGISTER_SUCCESS, "Successfully registered!"),
+                new Trigger(Signal.SESSION_RESTORED, "Logged-in due Session Reconnection."),
+                new Trigger(Signal.LOGOUT_SUCCESS, "Logged out successfully!"),
                 new Trigger(Signal.FAILURE, "Wrong password!"),
                 new Trigger(Signal.FAILURE, "Passwords didn't match, check them again!"),
                 new Trigger(Signal.FAILURE, "The chosen password isn't safe, please choose another one..."),
@@ -61,6 +67,8 @@ final class Rules {
                 new Trigger(Signal.REGISTER_PROMPT, "Lutfen kayit komutunu kullanin \"/register <sifre> <TekrarSifre>\""),
                 new Trigger(Signal.LOGIN_SUCCESS, "Giris basarili!"),
                 new Trigger(Signal.REGISTER_SUCCESS, "Basariyla kaydoldun!"),
+                new Trigger(Signal.SESSION_RESTORED, "Oturuma girisiniz otomatikmen yapilmistir."),
+                new Trigger(Signal.LOGOUT_SUCCESS, "Basariyla cikis yaptin!"),
                 new Trigger(Signal.FAILURE, "Yanlis sifre!"),
                 new Trigger(Signal.FAILURE, "Sifre eslesmiyor, tekrar deneyin!"),
                 new Trigger(Signal.FAILURE, "Sifreniz guvenli degil, lutfen farkli birsey secin!"),

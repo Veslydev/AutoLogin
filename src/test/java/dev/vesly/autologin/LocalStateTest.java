@@ -147,6 +147,18 @@ class LocalStateTest {
         assertThrows(IllegalArgumentException.class, () -> key(UUID, "auth.example.invalid:65536"));
     }
 
+    @Test void newAuthMeSessionLiteralsDoNotInvalidateExistingTriggers() {
+        var root = com.google.gson.JsonParser.parseString("""
+            {"enabled":true,"profiles":[{"account":"%s","server":"auth.example.invalid:25565","preset":"AUTHME_EN",
+              "triggers":[{"signal":"FAILURE","text":"Logged out successfully!"},
+                {"signal":"LOGOUT_SUCCESS","text":"The local backend ended your session."}]}]}
+            """.formatted(UUID)).getAsJsonObject();
+        var profile = Settings.File.parse(root).profiles().get(KEY);
+        assertEquals(Rules.Signal.FAILURE, profile.signal("Logged out successfully!", false));
+        assertEquals(Rules.Signal.LOGOUT_SUCCESS, profile.signal("The local backend ended your session.", false));
+        assertEquals(Rules.Signal.SESSION_RESTORED, profile.signal("Logged-in due Session Reconnection.", false));
+    }
+
     @Test void explicitOfflineIdentityIsCaseSensitiveScopedAndNeverSelectedForOnlineAuth() {
         var offline = new ProfileKey("offline:Fixture", KEY.server());
         var reconnect = LocalIdentity.capture(java.util.UUID.randomUUID(), "Fixture", true, KEY.server());

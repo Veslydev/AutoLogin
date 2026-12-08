@@ -58,6 +58,7 @@ class RuntimeIntegrationTest {
     private static final String PAPER_PORT = System.getProperty("autologin.paperPort");
     private static final String PAPER_PHASE = System.getProperty("autologin.paperPhase", "CONFIGURATION");
     private static final String PAPER_BACKEND = System.getProperty("autologin.paperBackend", "Paper/AuthMe");
+    private static final boolean PAPER_REAUTH = PAPER_BACKEND.equals("Paper/AuthMe chat");
     private static final boolean PAPER_EMAIL = Boolean.getBoolean("autologin.paperEmail");
     private static final boolean PAPER_EMAIL_ONLY = Boolean.getBoolean("autologin.paperEmailOnly");
     private static final boolean PAPER_WRONG_PASSWORD = Boolean.getBoolean("autologin.paperWrongPassword");
@@ -111,9 +112,15 @@ class RuntimeIntegrationTest {
                 assertTrue(password.equals(proxy.vault.get(profile).active().password()));
                 assertNull(proxy.vault.get(profile).pending());
                 assertEquals(Vault.Entry.EMPTY, proxy.vault.get(new ProfileKey(upstream.getId(), profile.server())));
+                wire.send(ProtocolState.GAME, new ClientboundSystemChatPacket(Component.text("Logged out successfully!"), false));
+                wire.send(ProtocolState.GAME, new ClientboundSystemChatPacket(Component.text("Local fixture login prompt"), false));
+                var reauth = wire.waitFor(ProtocolState.GAME, ServerboundChatCommandPacket.class);
+                assertTrue(("login " + password).equals(reauth.getCommand()));
+                wire.send(ProtocolState.GAME, new ClientboundSystemChatPacket(Component.text("Successful login!"), false));
+                proxy.await("Successful login!", 2);
                 assertFalse(proxy.contains(password), "Synthetic secret must not appear in Zenith output");
                 System.out.println("PASS: " + (NATIVE == null ? "Zenith JVM " : "Bundled Zenith native ") + RELEASE_MC
-                    + " loaded AutoLogin; CONFIGURATION registration and GAME login verified over loopback.");
+                    + " loaded AutoLogin; CONFIGURATION registration, GAME login and same-connection reauth verified over loopback.");
             }
         }
     }
@@ -323,6 +330,7 @@ class RuntimeIntegrationTest {
                         if (headless) {
                             proxy.await("Successful login!");
                         } else {
+                            if (TERMINAL_CHAT) proxy.await(register ? "register to the server" : "login with the command");
                             proxy.awaitExpected(local, ProtocolState.GAME, register ? Action.REGISTER : Action.LOGIN);
                             var savedBefore = proxy.vault.get(local);
                             String command = TERMINAL_CHAT ? (register ? "reg" : "l") : (register ? "register" : "login");
@@ -392,6 +400,7 @@ class RuntimeIntegrationTest {
     private static PaperJourney paperJourney(ServerSocket listener, int paperPort, String username, boolean register, boolean wrong,
                                              Path dir) throws Exception {
         Rules.Preset preset = switch (PAPER_BACKEND) {
+            case "Paper/AuthMe chat" -> Rules.Preset.AUTHME_EN;
             case "Paper/OpeNLogin" -> Rules.Preset.OPENLOGIN_EN;
             case "Paper/nLogin" -> Rules.Preset.NLOGIN_EN;
             case "Paper/LibreLogin" -> Rules.Preset.LIBRELOGIN_EN;
@@ -458,6 +467,20 @@ class RuntimeIntegrationTest {
                     proxy.await("Last submission phase: " + PAPER_PHASE);
                 }
                 var secret = proxy.vault.get(key).active();
+                if (PAPER_REAUTH && !register) {
+                    assertEquals("GAME", PAPER_PHASE);
+                    for (int cycle = 1; cycle <= 2; cycle++) {
+                        long verified = proxy.count("session: VERIFIED");
+                        proxy.command("say /logout");
+                        proxy.await("Logged out successfully!", cycle);
+                        proxy.await("Successful login!", cycle + 1);
+                        proxy.command("autologin status");
+                        proxy.await("session: VERIFIED", verified + 1);
+                        if (cycle == 1) Thread.sleep(AuthEngine.REAUTH_COOLDOWN_MS);
+                    }
+                    assertTrue(secret.equals(proxy.vault.get(key).active()));
+                    System.out.println("PASS: real Paper/AuthMe accepted two /logout and automatic GAME re-login cycles on one connection.");
+                }
                 assertFalse(proxy.contains(secret.password()), "Synthetic secret must not appear in Zenith output");
                 if (PAPER_EMAIL) assertFalse(proxy.contains(FIXTURE_EMAIL));
                 assertEquals(Vault.Entry.EMPTY, proxy.vault.get(new ProfileKey(hello.getProfileId(), key.server())));
@@ -576,6 +599,7 @@ class RuntimeIntegrationTest {
             String triggers = preset != Rules.Preset.NONE ? "\"preset\":\"" + preset.name() + "\"" : """
                 "triggers":[{"signal":"REGISTER_SUCCESS","text":"Successfully registered!"},
                   {"signal":"LOGIN_SUCCESS","text":"Successful login!"},
+                  {"signal":"LOGOUT_SUCCESS","text":"Logged out successfully!"},
                   {"signal":"FAILURE","text":"Wrong password!"},
                   {"signal":"LOGIN_PROMPT","text":"Local fixture login prompt"}]""";
             files.locked(() -> {
@@ -668,9 +692,13 @@ class RuntimeIntegrationTest {
         }
 
         void await(String expected) throws InterruptedException {
+            await(expected, 1);
+        }
+
+        void await(String expected, long occurrences) throws InterruptedException {
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(35);
             synchronized (log) {
-                while (!contains(expected)) {
+                while (count(expected) < occurrences) {
                     long remaining = until - System.nanoTime();
                     if (remaining <= 0 || !process.isAlive()) {
                         String status = log.stream().filter(line -> line.matches("Enabled: (true|false); profiles: \\d+; session: [A-Z_]+"))
