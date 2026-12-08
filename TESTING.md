@@ -187,3 +187,7 @@ BUILD SUCCESSFUL
 | `AutoLogin-0.1.0+1.21.11.jar` | `1f32a3b02896ec793af5644fa648ec0924cc4b4b4c39f524a60b8af5ddea93c7` |
 | Private native executable, 26.3.0 | `e0b07dffe7eb9d1404db0c0f37df098dc51e0f5a85ac12c1853eedb488f716a8` |
 | Private native executable, 1.21.11 | `bc1db4417b65c028002e14d0b1e720ce70c8745139c65f561f9b0799cc7f9b09` |
+
+## Automated releases
+
+Run `bash .github/scripts/test-release.sh` to exercise tag syntax, annotated and lightweight tag resolution, main ancestry, JAR metadata and checksums, and simulated draft publishing for both release types. The mock verifies that reruns preserve existing assets. Validate workflow syntax with official actionlint **1.7.7** (Linux amd64 archive SHA-256 `023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757`). The `release.yml` dispatch on `main` runs the JVM matrix and stages a package without creating a tag or release.

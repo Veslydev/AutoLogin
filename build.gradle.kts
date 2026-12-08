@@ -34,8 +34,12 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 tasks.processResources {
-    inputs.properties(mapOf("version" to project.version.toString(), "mc" to mc))
-    filesMatching("zenithproxy.plugin.json") { expand("version" to project.version, "mc" to mc) }
+    val releaseVersion = project.version.toString()
+    val sourceCommit = providers.gradleProperty("sourceCommit").getOrElse("local")
+    inputs.properties(mapOf("version" to releaseVersion, "mc" to mc, "sourceCommit" to sourceCommit))
+    // Zenith accepts only numeric plugin versions; keep the full SemVer in build metadata.
+    filesMatching("zenithproxy.plugin.json") { expand("version" to releaseVersion.substringBefore('-'), "mc" to mc) }
+    filesMatching("META-INF/autologin-build.properties") { expand("version" to releaseVersion, "commit" to sourceCommit) }
 }
 
 tasks.jar {

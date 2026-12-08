@@ -1,0 +1,89 @@
+name: JVM release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: autologin-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.ref.outputs.commit }}
+      version: ${{ steps.ref.outputs.version }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate tag or main-branch dry-run
+        id: ref
+        run: bash .github/scripts/release.sh validate
+
+  jvm:
+    needs: validate
+    uses: ./.github/workflows/jvm.yml
+    with:
+      commit: ${{ needs.validate.outputs.commit }}
+      artifact_prefix: AutoLogin-${{ github.run_attempt }}
+
+  package:
+    needs: [validate, jvm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: AutoLogin-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/jars
+      - name: Stage exact JVM assets and checksums
+        shell: bash
+        env:
+          COMMIT: ${{ needs.validate.outputs.commit }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          ARTIFACT_PREFIX: AutoLogin-${{ github.run_attempt }}
+        run: |
+          [[ "$COMMIT" == "$(git rev-parse HEAD)" ]]
+          bash .github/scripts/release.sh stage "$VERSION" "$COMMIT" "$RUNNER_TEMP/jars" "$RUNNER_TEMP/package" "$ARTIFACT_PREFIX"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: AutoLogin-release-package-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [validate, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: AutoLogin-release-package-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package
+      - name: Publish the verified tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          COMMIT: ${{ needs.validate.outputs.commit }}
+        run: bash .github/scripts/release.sh publish "$VERSION" "$COMMIT" "$RUNNER_TEMP/package"
