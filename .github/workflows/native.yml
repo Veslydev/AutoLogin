@@ -1,6 +1,10 @@
 name: Native (experimental)
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [release-hardening]
+    paths: [.github/workflows/native.yml]
 
 permissions:
   contents: read
