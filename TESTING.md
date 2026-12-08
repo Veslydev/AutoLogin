@@ -143,3 +143,47 @@ Independently rerun from `fc5e3f37583b4d9529a336408ca94d44aeb5d53a` plus the thr
 - Partial prompt matching is literal whole-word/phrase matching on system messages, not regex. Manual CONFIGURATION-phase controller AutoSave remains unsupported by the pinned core's forwarding path; stored-credential headless CONFIGURATION authentication is separate.
 
 The independent runner used the pinned release JARs, Temurin 25, `--offline --no-daemon --max-workers=1`, `-PcontrollerPaperPort=46710 -PcontrollerPaperChat=false -PpaperPort=46710 -PpaperPhase=GAME` for 26.3.0, and the same parameters with port 46711 and `-PcontrollerPaperChat=true -Pmc=1.21.11` for 1.21.11. The targeted 1.21.11 rerun used `-PpaperPort=46711 -PpaperPhase=GAME test --tests '*pinnedBackendRegisters*'` after enabling GAME dialogs. Both isolated backends were stopped.
+
+## Terminal and trusted local/offline AutoSave (2026-12-08)
+
+The new tests used Paper 26.3 build 273 and Paper 1.21.11 build 132 with AuthMe 6.0.1-b2770. The former presented GAME dialogs; the latter used GAME system-chat prompts and AuthMe's `/l` and `/reg` aliases. Both upstream Zenith logins and both backend servers were offline-mode. All usernames, passwords, session-authority credentials and vaults were isolated fixtures.
+
+| Mode | Coverage |
+| --- | --- |
+| JVM 26.3.0 | Both real tests passed: terminal auth and trusted loopback offline controller with Zenith whitelist disabled. |
+| JVM 1.21.11 | Both real tests passed with custom aliases and partial prompts; the same trusted loopback access rule applied. |
+| Terminal checks | Actual `say /register`, `m /login` and `sendMessage` (plus short auth aliases) used stock terminal input. Successful submissions saved; headless reconnect used the vault. One wrong-password attempt and one packet-body logging refusal left the existing credential unchanged. Zenith output had neither synthetic password. A command-dispatch test checked that the local context became sensitive and a Discord context calling the same alias did not enter the AutoSave path. No Discord account or bot was used. |
+| Trusted local checks | The downstream Minecraft client used the real unencrypted Zenith login with `verifyUsers` and the whitelist off. The controller saved after success, a spectator did not, and packet logging prevented saving. Socket-boundary tests reject a wildcard bind, a different configured and actual trust boundary, and a non-loopback peer. The live fixture never opened a public bind. |
+| Verified controller regression | Both JVM variants passed the actual keyed downstream login fixture and controller workflow again. The negative test submits only after the claimed offline UUID connection has joined GAME; a claimed offline UUID is not equivalent to the authorized controller UUID. |
+
+Both stock terminals add entered lines to an in-memory JLine history before dispatch. Neither pinned terminal manager installs a disk history file; the real tests also found no history file in their working directories. The wrapper marks recognized terminal auth input sensitive before execution output and does not log the arguments. Ordinary chat continues through the original `SendMessageCommand`. A startup duplicate-root warning is expected because Zenith publicly registers the wrapper into the existing Brigadier tree. Stock completions can log the line before dispatch if they time out; the tests and supported setup use `interactiveTerminal.alwaysOnCompletions: false`. Do not use tab completion on a password line. The wrapper cannot undo console echo or external transcripts.
+
+Reproduction uses the bundled JDK 25 toolchain and the checksum-pinned official Zenith JARs in `D` above. Start the disposable Paper servers bound to `127.0.0.1`, with AuthMe postjoin enabled on port 46710 and disabled (chat prompts) on port 46711. Change only fixture configuration: disable AuthMe prejoin for these manual GAME tests. The harness starts a loopback proxy, sets explicit AutoSave opt-ins, and uses synthetic inputs. Shut down the fixtures when done.
+
+```sh
+./gradlew --offline --max-workers=1 -PzenithRuntimeJar="$D/ZenithProxy.jar" \
+  -PterminalPaperPort=46710 -PcontrollerPaperPort=46710 -PcontrollerTrustedLocal=true \
+  test --tests '*normalTerminalSay*' --tests '*authenticatedMinecraftController*'
+./gradlew --offline --max-workers=1 -Pmc=1.21.11 -PzenithRuntimeJar="$D/ZenithProxy-1.21.11.jar" \
+  -PterminalPaperPort=46711 -PterminalPaperChat=true -PcontrollerPaperPort=46711 -PcontrollerPaperChat=true \
+  -PcontrollerTrustedLocal=true test --tests '*normalTerminalSay*' --tests '*authenticatedMinecraftController*'
+```
+
+The [JVM build matrix](https://github.com/Veslydev/AutoLogin/actions/runs/48032329890) passed **39 tests per runtime** with three optional real-backend tests skipped. Both README flowcharts parsed as Mermaid `flowchart-v2` with Mermaid 11.12.2. Packaging includes AutoLogin classes and metadata only in the JVM JARs. The native release archive remains a private CI artifact while licensing and corresponding-source/notice obligations for the combined image are unresolved.
+
+Both jobs in the [private native build](https://github.com/Veslydev/AutoLogin/actions/runs/48032328797) passed the bundled loopback harness at code commit `0608c1082a0dcfb07f498983e1e12a8d67dba63c`. Each had 39 passes and three optional real-backend skips. The isolated runners used two CPUs and a 5 GiB builder heap with 6,787–6,822 MiB available before Gradle. Peak RSS was 6,036,724 KiB for 1.21.11 and 5,801,264 KiB for 26.3.0. There was no native compilation on the shared host.
+
+Both native executables were downloaded, checksummed, and tested again against Paper by adding `-PnativeTestBinary=<downloaded executable>` to each real-backend command above. Each executable passed both the terminal and trusted loopback journeys (2/2 on each version). The actual outputs were:
+
+```text
+PASS: real terminal say registered and logged in, headless reconnect used the saved vault, rejection and logging did not overwrite it, and output contained neither synthetic password.
+PASS: trusted loopback offline controller with whitelist off registered and logged in manually; logging and spectator did not save; headless reconnect used the vault.
+BUILD SUCCESSFUL
+```
+
+| Artifact | SHA-256 of the file, excluding the CI ZIP |
+| --- | --- |
+| `AutoLogin-0.1.0+26.3.0.jar` | `622a495715e852c426e8d3a998e7adf7adccf4ad5c31cbbb1cacad2ecf2ae0bd` |
+| `AutoLogin-0.1.0+1.21.11.jar` | `1f32a3b02896ec793af5644fa648ec0924cc4b4b4c39f524a60b8af5ddea93c7` |
+| Private native executable, 26.3.0 | `e0b07dffe7eb9d1404db0c0f37df098dc51e0f5a85ac12c1853eedb488f716a8` |
+| Private native executable, 1.21.11 | `bc1db4417b65c028002e14d0b1e720ce70c8745139c65f561f9b0799cc7f9b09` |

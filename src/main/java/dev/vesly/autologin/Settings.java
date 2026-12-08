@@ -31,12 +31,18 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
     record Profile(boolean login, boolean register, boolean autosave, boolean authmeDialogs, int delayMs,
                    Preset preset, String loginCommand, String registerCommand, Layout registerLayout,
                    List<ProfileKey.Endpoint> aliases, Map<String, Signal> triggers, UUID autosaveController,
-                   List<Trigger> partialPrompts) {
+                   List<Trigger> partialPrompts, boolean terminalAutosave, boolean trustedLocalAutosave) {
         Profile(boolean login, boolean register, boolean autosave, boolean authmeDialogs, int delayMs,
                 Preset preset, String loginCommand, String registerCommand, Layout registerLayout,
                 List<ProfileKey.Endpoint> aliases, Map<String, Signal> triggers) {
             this(login, register, autosave, authmeDialogs, delayMs, preset, loginCommand, registerCommand, registerLayout,
-                aliases, triggers, null, List.of());
+                aliases, triggers, null, List.of(), false, false);
+        }
+        Profile(boolean login, boolean register, boolean autosave, boolean authmeDialogs, int delayMs,
+                Preset preset, String loginCommand, String registerCommand, Layout registerLayout,
+                List<ProfileKey.Endpoint> aliases, Map<String, Signal> triggers, UUID autosaveController, List<Trigger> partialPrompts) {
+            this(login, register, autosave, authmeDialogs, delayMs, preset, loginCommand, registerCommand, registerLayout,
+                aliases, triggers, autosaveController, partialPrompts, false, false);
         }
         boolean allows(Action action) { return action == Action.LOGIN ? login : register; }
         String command(Action action) { return action == Action.LOGIN ? loginCommand : registerCommand; }
@@ -74,7 +80,7 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
         private static final Set<String> ROOT_FIELDS = Set.of("enabled", "profiles");
         private static final Set<String> PROFILE_FIELDS = Set.of("account", "server", "login", "register", "autosave",
             "authmeDialogs", "delayMs", "preset", "loginCommand", "registerCommand", "registerLayout", "aliases", "triggers",
-            "autosaveController", "partialPrompts");
+            "autosaveController", "partialPrompts", "terminalAutosave", "trustedLocalAutosave");
         private final PrivateFiles files;
 
         File(PrivateFiles files) { this.files = files; }
@@ -186,7 +192,8 @@ record Settings(boolean enabled, Map<ProfileKey, Settings.Profile> profiles, Map
                     bool(entry, "authmeDialogs"), delay(entry), preset,
                     commandName(string(entry, "loginCommand", "login")), commandName(string(entry, "registerCommand", "register")),
                     option(Layout.class, string(entry, "registerLayout", "PASSWORD_CONFIRM")), List.copyOf(endpoints), Map.copyOf(triggers),
-                    entry.has("autosaveController") ? ProfileKey.account(string(entry, "autosaveController", "")) : null, List.copyOf(partial));
+                    entry.has("autosaveController") ? ProfileKey.account(string(entry, "autosaveController", "")) : null,
+                    List.copyOf(partial), bool(entry, "terminalAutosave"), bool(entry, "trustedLocalAutosave"));
                 if (profile.loginCommand().equals(profile.registerCommand()) || profiles.putIfAbsent(key, profile) != null) throw invalid();
             }
             if (aliases.keySet().stream().anyMatch(profiles::containsKey)) throw invalid();

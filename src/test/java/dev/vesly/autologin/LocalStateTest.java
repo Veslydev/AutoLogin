@@ -18,6 +18,38 @@ import java.util.concurrent.Executors;
 import static org.junit.jupiter.api.Assertions.*;
 
 class LocalStateTest {
+    @Test void unverifiedControllerSocketCannotUseAPublicBindOrANonlocalPeer() {
+        var local = new java.net.InetSocketAddress(java.net.InetAddress.ofLiteral("127.0.0.1"), 25565);
+        var remote = new java.net.InetSocketAddress(java.net.InetAddress.ofLiteral("192.0.2.10"), 44220);
+        assertTrue(ControllerAuthentication.loopbackOnly("127.0.0.1", "127.0.0.1", local, local));
+        assertFalse(ControllerAuthentication.loopbackOnly("0.0.0.0", "127.0.0.1", local, local));
+        assertFalse(ControllerAuthentication.loopbackOnly("127.0.0.1", "0.0.0.0", local, local));
+        assertFalse(ControllerAuthentication.loopbackOnly("127.0.0.1", "127.0.0.1", local, remote));
+        assertFalse(ControllerAuthentication.loopbackOnly("localhost", "localhost", local, local));
+    }
+
+    @Test void onlyLocalTerminalSaySetsTheSensitiveFlagForAuth() throws Exception {
+        var store = new Vault(new PrivateFiles(temporary.resolve("terminal-wrapper")));
+        var engine = new AuthEngine(store);
+        var wrapper = new TerminalSayCommand(engine, new AutoLoginModule(engine));
+        var dispatcher = new com.mojang.brigadier.CommandDispatcher<com.zenith.command.api.CommandContext>();
+        var message = dispatcher.register(wrapper.register());
+        dispatcher.register(wrapper.redirect("say", message));
+        dispatcher.register(wrapper.redirect("m", message));
+        for (String alias : new String[]{"say", "m", "sendMessage"}) {
+            String input = alias + " /login FixtureSensitive907";
+            var local = com.zenith.command.api.CommandContext.create(input, com.zenith.command.api.CommandSources.TERMINAL);
+            dispatcher.execute(input.replace("sendMessage", "sendmessage"), local);
+            assertTrue(local.isSensitiveInput());
+            var other = com.zenith.command.api.CommandContext.create(input, com.zenith.command.api.CommandSources.DISCORD);
+            dispatcher.execute(input.replace("sendMessage", "sendmessage"), other);
+            assertFalse(other.isSensitiveInput());
+        }
+        String plain = "say fixture public message";
+        var local = com.zenith.command.api.CommandContext.create(plain, com.zenith.command.api.CommandSources.TERMINAL);
+        dispatcher.execute(plain, local);
+        assertFalse(local.isSensitiveInput());
+    }
     private static final String UUID = "12345678-1234-4321-8234-123456789abc";
     private static final ProfileKey KEY = key(UUID, "auth.example.invalid:25565");
     private static final Vault.Secret FIXTURE = new Vault.Secret("FixtureOnly9367", "fixture@example.invalid");
