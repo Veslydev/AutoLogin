@@ -77,7 +77,7 @@ Set `interactiveTerminal.alwaysOnCompletions: false` in Zenith and restart. Add 
 {"terminalAutosave":true}
 ```
 
-Terminal equivalent: `autologin server terminal-autosave <account> <host:port> true`. At a server auth prompt, use `say /login <password>` or `say /register <password> <confirm>`. The built-in `m` and `sendMessage` aliases also work. AutoLogin redacts its output and marks the input sensitive so Zenith does not relay it to Discord. The stock terminal keeps a session history in memory; do not use terminal completion on a credential line. The typed text can still be visible on-screen or recorded by an external console. The hidden local editor is safer.
+Terminal equivalent: `autologin server terminal-autosave <account> <host:port> true`. Once `autologin status` works and shows an expected prompt, use `say /login <password>` or `say /register <password> <confirm>`. The built-in `m` and `sendMessage` aliases also work. AutoLogin marks recognized auth input sensitive so Zenith does not relay it to Discord, and refuses it outside an eligible flow instead of echoing it. The stock terminal keeps a session history in memory; do not use terminal completion on a credential line. The typed text can still be visible on-screen or recorded by an external console. The hidden local editor is safer.
 
 ## Prompts and limits
 

@@ -253,8 +253,13 @@ class RuntimeIntegrationTest {
                                 if (TRUSTED_LOCAL) proxy.awaitStatus("Trusted local/offline GAME controller: active (not verified)",
                                     "Expected the trusted local access boundary");
                                 else if (!unverified) proxy.awaitController(connectedController);
-                                else proxy.awaitStatus("Verified GAME controller: none (Zenith downstream verification is disabled)",
-                                    "An offline claim must not be accepted as the controller UUID");
+                                else {
+                                    proxy.awaitStatus("Verified GAME controller: none (Zenith downstream verification is disabled)",
+                                        "An offline claim must not be accepted as the controller UUID");
+                                    // This is a readiness report for the socket, not an AutoSave grant for this profile.
+                                    proxy.awaitStatus("Trusted local/offline GAME controller: active (not verified)",
+                                        "The negative control must finish the downstream login before it submits");
+                                }
                                 proxy.awaitExpected(local, ProtocolState.GAME, expected);
                                 if (!CONTROLLER_CHAT && saves) {
                                     assertTrue(actor.dialog.await(5, TimeUnit.SECONDS), "AuthMe GAME dialog did not reach the controller");
